@@ -6,7 +6,7 @@ version = "1.0.0"
 name = "Better First Person"
 description = "Client-side LeviLamina mod with a visible first-person player model and customizable camera profiles."
 tags = ["client", "camera", "visual", "quality-of-life"]
-logo = "https://avatars.githubusercontent.com/u/226686108?v=4"
+logo = "https://raw.githubusercontent.com/SeraKyrie/Better-First-Person/main/assets/icon.png"
 
 [[variants.""]]
 side = "client"
