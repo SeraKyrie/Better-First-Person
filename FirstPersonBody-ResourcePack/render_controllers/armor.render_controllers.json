@@ -1,0 +1,16 @@
+{
+  "format_version": "1.8.0",
+  "render_controllers": {
+    "controller.render.armor": {
+      "geometry": "Geometry.default",
+      "materials": [{ "*": "variable.is_enchanted ? Material.enchanted : Material.default" }],
+      "textures": ["variable.has_trim ? variable.trim_path : Texture.default", "Texture.enchanted"],
+      "part_visibility": [
+        { "*": true },
+        { "head": "!(query.is_local_player && query.distance_from_camera < 3.0) || query.is_in_ui" },
+        { "hat": "!(query.is_local_player && query.distance_from_camera < 3.0) || query.is_in_ui" },
+        { "helmet": "!(query.is_local_player && query.distance_from_camera < 3.0) || query.is_in_ui" }
+      ]
+    }
+  }
+}

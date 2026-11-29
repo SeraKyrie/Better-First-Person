@@ -1,0 +1,111 @@
+{
+  "format_version": "1.8.0",
+  "render_controllers": {
+    "controller.render.player.first_person": {
+      "geometry": "Geometry.default",
+      "materials": [{ "*": "Material.default" }],
+      "textures": ["Texture.default"],
+      "part_visibility": [
+        { "*": true },
+        { "head": "query.is_in_ui || variable.is_paperdoll" },
+        { "hat": "query.is_in_ui || variable.is_paperdoll" },
+        { "headwear": "query.is_in_ui || variable.is_paperdoll" },
+        { "helmet": "(query.is_in_ui || variable.is_paperdoll) && variable.helmet_layer_visible" }
+      ]
+    },
+    "controller.render.player.third_person": {
+      "geometry": "Geometry.default",
+      "materials": [{ "*": "Material.default" }],
+      "textures": ["Texture.default"],
+      "part_visibility": [
+        { "*": true },
+        { "head": "query.is_in_ui || variable.is_paperdoll || query.distance_from_camera >= 1.5" },
+        { "hat": "query.is_in_ui || variable.is_paperdoll || query.distance_from_camera >= 1.5" },
+        { "headwear": "query.is_in_ui || variable.is_paperdoll || query.distance_from_camera >= 1.5" },
+        { "helmet": "(query.is_in_ui || variable.is_paperdoll || query.distance_from_camera >= 1.5) && variable.helmet_layer_visible" },
+        { "leftLegging": "variable.leg_layer_visible" },
+        { "rightLegging": "variable.leg_layer_visible" },
+        { "leftBoot": "variable.boot_layer_visible" },
+        { "rightBoot": "variable.boot_layer_visible" },
+        { "leftSock": "variable.boot_layer_visible && variable.leg_layer_visible" },
+        { "rightSock": "variable.boot_layer_visible && variable.leg_layer_visible" },
+        { "bodyArmor": "variable.chest_layer_visible" },
+        { "leftArmArmor": "variable.chest_layer_visible" },
+        { "rightArmArmor": "variable.chest_layer_visible" },
+        { "belt": "variable.chest_layer_visible && variable.leg_layer_visible" }
+      ]
+    },
+    "controller.render.persona_animated_face.first_person": {
+      "rebuild_animation_matrices": true,
+      "geometry": "Geometry.animated_face",
+      "materials": [{ "*": "query.is_spectator ? Material.spectator : Material.animated" }],
+      "textures": ["Texture.animated_face"],
+      "part_visibility": [
+        { "*": "!query.is_spectator" },
+        { "head": "query.is_spectator || query.is_in_ui || variable.is_paperdoll" },
+        { "hat": "query.is_spectator || query.is_in_ui || variable.is_paperdoll" },
+        { "helmet": "(query.is_spectator || query.is_in_ui || variable.is_paperdoll) && variable.helmet_layer_visible" },
+        { "leftLegging": "variable.leg_layer_visible && !query.is_spectator" },
+        { "rightLegging": "variable.leg_layer_visible && !query.is_spectator" },
+        { "leftBoot": "variable.boot_layer_visible && !query.is_spectator" },
+        { "rightBoot": "variable.boot_layer_visible && !query.is_spectator" },
+        { "leftSock": "variable.boot_layer_visible && variable.leg_layer_visible && !query.is_spectator" },
+        { "rightSock": "variable.boot_layer_visible && variable.leg_layer_visible && !query.is_spectator" },
+        { "bodyArmor": "variable.chest_layer_visible && !query.is_spectator" },
+        { "leftArmArmor": "variable.chest_layer_visible && !query.is_spectator" },
+        { "rightArmArmor": "variable.chest_layer_visible && !query.is_spectator" },
+        { "belt": "variable.chest_layer_visible && variable.leg_layer_visible && !query.is_spectator" },
+        { "cape": "!query.is_spectator" }
+      ],
+      "uv_anim": {
+        "offset": [
+          0.0,
+          "variable.use_blinking_animation ? variable.is_blinking * 0.5 : Math.mod(Math.floor(query.life_time * 7), variable.animation_frames_face) / variable.animation_frames_face"
+        ],
+        "scale": [1.0, 1.0]
+      },
+      "color": {
+        "r": "1.0f",
+        "g": "1.0f",
+        "b": "1.0f",
+        "a": "0.3f"
+      }
+    },
+    "controller.render.persona_animated_face.third_person": {
+      "rebuild_animation_matrices": true,
+      "geometry": "Geometry.animated_face",
+      "materials": [{ "*": "query.is_spectator ? Material.spectator : Material.animated" }],
+      "textures": ["Texture.animated_face"],
+      "part_visibility": [
+        { "*": "!query.is_spectator" },
+        { "head": "query.is_spectator || query.is_in_ui || variable.is_paperdoll || query.distance_from_camera >= 1.5" },
+        { "hat": "query.is_spectator || query.is_in_ui || variable.is_paperdoll || query.distance_from_camera >= 1.5" },
+        { "helmet": "(query.is_spectator || query.is_in_ui || variable.is_paperdoll || query.distance_from_camera >= 1.5) && variable.helmet_layer_visible" },
+        { "leftLegging": "variable.leg_layer_visible && !query.is_spectator" },
+        { "rightLegging": "variable.leg_layer_visible && !query.is_spectator" },
+        { "leftBoot": "variable.boot_layer_visible && !query.is_spectator" },
+        { "rightBoot": "variable.boot_layer_visible && !query.is_spectator" },
+        { "leftSock": "variable.boot_layer_visible && variable.leg_layer_visible && !query.is_spectator" },
+        { "rightSock": "variable.boot_layer_visible && variable.leg_layer_visible && !query.is_spectator" },
+        { "bodyArmor": "variable.chest_layer_visible && !query.is_spectator" },
+        { "leftArmArmor": "variable.chest_layer_visible && !query.is_spectator" },
+        { "rightArmArmor": "variable.chest_layer_visible && !query.is_spectator" },
+        { "belt": "variable.chest_layer_visible && variable.leg_layer_visible && !query.is_spectator" },
+        { "cape": "!query.is_spectator" }
+      ],
+      "uv_anim": {
+        "offset": [
+          0.0,
+          "variable.use_blinking_animation ? variable.is_blinking * 0.5 : Math.mod(Math.floor(query.life_time * 7), variable.animation_frames_face) / variable.animation_frames_face"
+        ],
+        "scale": [1.0, 1.0]
+      },
+      "color": {
+        "r": "1.0f",
+        "g": "1.0f",
+        "b": "1.0f",
+        "a": "0.3f"
+      }
+    }
+  }
+}
