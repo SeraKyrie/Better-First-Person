@@ -17,5 +17,5 @@ platform = "win-x64"
 
 [[variants."".assets]]
 type = "zip"
-urls = ["https://{{id}}/releases/download/v{{version}}/Better-First-Person-client-windows-x64.zip"]
+urls = ["https://{{id}}/releases/download/v{{version}}/Better-First-Person-lip-client-windows-x64.zip"]
 place = [{ src = "FirstPersonBody/", dest = "mods/FirstPersonBody/" }]
