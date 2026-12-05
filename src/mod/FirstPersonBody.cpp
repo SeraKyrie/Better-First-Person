@@ -3,11 +3,13 @@
 
 #include "ll/api/Config.h"
 #include "ll/api/memory/Hook.h"
+#include "ll/api/memory/Memory.h"
 #include "ll/api/mod/RegisterHelper.h"
 #include "mc/client/model/models/Model.h"
 #include "mc/client/model/models/DataDrivenGeometry.h"
 #include "mc/client/game/ClientInstance.h"
 #include "mc/client/game/IClientInstance.h"
+#include "mc/client/hitresult/HitDetectSystem.h"
 #include "mc/client/options/IOptionRegistry.h"
 #include "mc/client/model/geom/ModelPart.h"
 #include "mc/client/renderer/actor/ActorRenderData.h"
@@ -19,6 +21,8 @@
 #include "mc/client/renderer/controller/RenderController.h"
 #include "mc/client/renderer/actor/v2/DataDrivenRendererV2.h"
 #include "mc/client/renderer/game/ItemInHandRenderer.h"
+#include "mc/deps/ecs/gamerefs_entity/EntityContext.h"
+#include "mc/entity/components/VanillaOffsetComponent.h"
 #include "mc/deps/shared_types/v1_21_100/camera/PlayerViewMode.h"
 #include "mc/deps/core/math/Vec3.h"
 #include "mc/deps/core/string/HashedString.h"
@@ -26,6 +30,8 @@
 #include "mc/util/molang/ExpressionNode.h"
 #include "mc/world/level/BlockSource.h"
 #include "mc/world/level/ShapeType.h"
+#include "mc/world/gamemode/GameMode.h"
+#include "mc/world/gamemode/SurvivalMode.h"
 #include "mc/world/actor/RenderParams.h"
 #include "mc/world/actor/animation/AnimationComponent.h"
 #include "mc/world/actor/animation/BoneOrientation.h"
@@ -36,11 +42,14 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <cstdint>
+#include <cstring>
 #include <filesystem>
-#include <functional>
 #include <glm/gtc/matrix_transform.hpp>
 #include <memory>
 #include <nlohmann/json.hpp>
+#include <mutex>
+#include <optional>
 #include <string>
 #include <unordered_set>
 #include <utility>
@@ -53,12 +62,41 @@ namespace {
 
 using RenderPlayerModelFn = bool (*)(IClientInstance const*);
 
+struct CameraPickTarget {
+    BlockPos block;
+    uchar face;
+};
+
 std::atomic<bool> firstPersonView{false};
 std::atomic<bool> enabled{true};
 std::atomic<bool> renderHookAttempted{false};
 std::atomic<bool> cameraViewStackMissingLogged{false};
 std::atomic<bool> localPlayerDitheringSuppressed{false};
 std::atomic<LocalPlayer*> activeLocalPlayer{nullptr};
+std::mutex renderedCameraOffsetMutex;
+glm::vec3 renderedCameraWorldOffset{0.0f};
+glm::vec3 renderedCameraForward{0.0f, 0.0f, -1.0f};
+bool renderedCameraForwardValid = false;
+using HitDetectEvaluateFn =
+    void (*)(HitDetectSystem*, IClientInstance&, float, Actor&, LocalPlayer&, bool, HitResult&, HitResult&);
+std::mutex hitDetectHookMutex;
+ll::memory::FuncPtr hitDetectEvaluateTarget{};
+ll::memory::FuncPtr hitDetectEvaluateOriginal{};
+bool hitDetectHookAttempted = false;
+bool hitDetectHookInstalled = false;
+std::array<std::atomic<bool>, 2> hitDetectInvocationLogged{};
+std::array<std::atomic<bool>, 2> hitDetectOffsetLogged{};
+std::mutex hitDetectPickTraceMutex;
+std::mutex cameraPickTargetMutex;
+std::optional<struct CameraPickTarget> latestCameraPickTarget;
+std::chrono::steady_clock::time_point latestCameraPickTargetUpdatedAt{};
+bool cameraInteractionHooksInstalled = false;
+bool cameraSelectionRenderHooksInstalled = false;
+std::atomic<bool> cameraActionTargetLogged{false};
+glm::vec3 hitDetectPickTraceOffset{0.0f};
+std::chrono::steady_clock::time_point hitDetectPickTraceChangedAt{};
+bool hitDetectPickTraceInitialized = false;
+bool hitDetectPickTracePending = false;
 struct CameraOffset {
     float vertical;
     float forward;
@@ -77,28 +115,97 @@ CameraMode lastDiagnosticCameraMode = CameraMode::Count;
 CameraOffset lastDiagnosticRequestedOffset{};
 std::chrono::steady_clock::time_point cameraDiagnosticChangedAt{};
 bool cameraDiagnosticPending = false;
-float cameraCollisionScale = 1.0F;
-std::chrono::steady_clock::time_point cameraCollisionScaleUpdatedAt{};
-bool cameraCollisionScaleInitialized = false;
+
+void setRenderedCameraWorldOffset(glm::vec3 const& offset) {
+    std::lock_guard lock(renderedCameraOffsetMutex);
+    renderedCameraWorldOffset = offset;
+    renderedCameraForwardValid = false;
+}
+
+void setRenderedCameraState(glm::vec3 const& offset, glm::vec3 const& forward) {
+    std::lock_guard lock(renderedCameraOffsetMutex);
+    renderedCameraWorldOffset = offset;
+    renderedCameraForward = forward;
+    renderedCameraForwardValid = true;
+}
+
+struct RenderedCameraState {
+    glm::vec3 offset;
+    glm::vec3 forward;
+    bool forwardValid;
+};
+
+RenderedCameraState getRenderedCameraState() {
+    std::lock_guard lock(renderedCameraOffsetMutex);
+    return {renderedCameraWorldOffset, renderedCameraForward, renderedCameraForwardValid};
+}
+
+std::optional<CameraPickTarget> getRecentCameraPickTarget() {
+    if (!enabled.load(std::memory_order_relaxed) || !firstPersonView.load(std::memory_order_relaxed)) {
+        return std::nullopt;
+    }
+
+    RenderedCameraState const cameraState = getRenderedCameraState();
+    if (!cameraState.forwardValid || glm::length(cameraState.offset) <= 0.001F) {
+        return std::nullopt;
+    }
+
+    std::lock_guard lock(cameraPickTargetMutex);
+    if (!latestCameraPickTarget
+        || std::chrono::steady_clock::now() - latestCameraPickTargetUpdatedAt > std::chrono::milliseconds(150)) {
+        return std::nullopt;
+    }
+    return latestCameraPickTarget;
+}
+
+void publishCameraPickTarget(HitResult const& hitResult) {
+    std::lock_guard lock(cameraPickTargetMutex);
+    if (hitResult.mType == HitResultType::Tile) {
+        latestCameraPickTarget = CameraPickTarget{hitResult.mBlock, hitResult.mFacing};
+    } else {
+        latestCameraPickTarget.reset();
+    }
+    latestCameraPickTargetUpdatedAt = std::chrono::steady_clock::now();
+}
+
+void logCameraActionTarget(
+    char const*        action,
+    BlockPos const&    inputBlock,
+    uchar              inputFace,
+    CameraPickTarget const& cameraTarget
+) {
+    if (cameraActionTargetLogged.exchange(true, std::memory_order_relaxed)) {
+        return;
+    }
+    FirstPersonBodyMod::getInstance().getSelf().getLogger().info(
+        "Split-control block action: action={}, inputBlock={}, inputFace={}, cameraPickBlock={}, "
+        "cameraPickFace={}.",
+        action,
+        inputBlock.toString(),
+        static_cast<int>(inputFace),
+        cameraTarget.block.toString(),
+        static_cast<int>(cameraTarget.face)
+    );
+}
 
 char const* cameraModeName(CameraMode mode) {
     switch (mode) {
     case CameraMode::Normal:
-        return "Normal";
+        return "Default";
     case CameraMode::LookingDown:
-        return "Looking down";
+        return "Looking Down";
     case CameraMode::LookingUp:
-        return "Looking up";
+        return "Looking Up";
     case CameraMode::Sneaking:
-        return "Sneaking";
+        return "Crouching (Sneak)";
     case CameraMode::Swimming:
         return "Swimming";
     case CameraMode::Elytra:
-        return "Elytra / gliding";
+        return "Gliding (Elytra)";
     case CameraMode::Bow:
-        return "Drawing bow";
+        return "Drawing Bow";
     case CameraMode::Crossbow:
-        return "Crossbow";
+        return "Crossbow Held";
     case CameraMode::Count:
         break;
     }
@@ -137,26 +244,6 @@ CameraOffset smoothCameraOffset(CameraOffset requested, std::chrono::steady_cloc
     return interpolateCameraOffset(now);
 }
 
-float smoothCameraCollisionScale(float requested, std::chrono::steady_clock::time_point now) {
-    constexpr float smoothingSeconds = 0.08F;
-    if (!cameraCollisionScaleInitialized) {
-        cameraCollisionScale = requested;
-        cameraCollisionScaleUpdatedAt = now;
-        cameraCollisionScaleInitialized = true;
-        return requested;
-    }
-
-    float elapsed = std::clamp(
-        std::chrono::duration<float>(now - cameraCollisionScaleUpdatedAt).count(),
-        0.0F,
-        0.25F
-    );
-    float blend = 1.0F - std::exp(-elapsed / smoothingSeconds);
-    cameraCollisionScale += (requested - cameraCollisionScale) * blend;
-    cameraCollisionScaleUpdatedAt = now;
-    return cameraCollisionScale;
-}
-
 void resetCameraOffsetState() {
     cameraOffsetTransitionInitialized = false;
     cameraLookUpInitialized = false;
@@ -166,48 +253,12 @@ void resetCameraOffsetState() {
     localPlayerDitheringSuppressed.store(false, std::memory_order_relaxed);
     lastDiagnosticCameraMode = CameraMode::Count;
     cameraDiagnosticPending = false;
-    cameraCollisionScaleInitialized = false;
-}
-
-glm::vec3 clampCameraOffsetToBlocks(LocalPlayer& player, mce::Camera const& camera, glm::vec3 offset) {
-    float offsetLength = glm::length(offset);
-    if (offsetLength <= 0.001f) {
-        return offset;
+    setRenderedCameraWorldOffset(glm::vec3{0.0f});
+    {
+        std::lock_guard lock(cameraPickTargetMutex);
+        latestCameraPickTarget.reset();
+        latestCameraPickTargetUpdatedAt = {};
     }
-
-    glm::vec3 cameraPosition = camera.mPosition.get();
-    constexpr float clearance = 0.08f;
-    Vec3 start{cameraPosition.x, cameraPosition.y, cameraPosition.z};
-    Vec3 end{
-        cameraPosition.x + offset.x,
-        cameraPosition.y + offset.y,
-        cameraPosition.z + offset.z
-    };
-    static std::function<bool(BlockSource const&, Block const&, bool)> const shouldCheckBlock =
-        [](BlockSource const&, Block const&, bool) { return true; };
-    HitResult hit = player.getDimensionBlockSource().clip(
-        start,
-        end,
-        false,
-        ShapeType::CollisionForCamera,
-        static_cast<int>(std::ceil(offsetLength)),
-        false,
-        false,
-        &player,
-        shouldCheckBlock,
-        false
-    );
-    if (hit.mType != HitResultType::Tile) {
-        return offset;
-    }
-
-    glm::vec3 hitDelta{
-        hit.mPos.x - cameraPosition.x,
-        hit.mPos.y - cameraPosition.y,
-        hit.mPos.z - cameraPosition.z
-    };
-    float safeDistance = std::max(0.0f, glm::length(hitDelta) - clearance);
-    return offset * std::clamp(safeDistance / offsetLength, 0.0f, 1.0f);
 }
 
 ll::memory::FuncPtr renderPlayerModelTarget = nullptr;
@@ -721,6 +772,566 @@ LL_TYPE_INSTANCE_HOOK(
     );
 }
 
+void hitDetectCameraOffsetDetour(
+    HitDetectSystem* system,
+    IClientInstance& client,
+    float frameAlpha,
+    Actor& cameraEntity,
+    LocalPlayer& player,
+    bool isPicking,
+    HitResult& hitResult,
+    HitResult& liquidHitResult
+) {
+    auto const original = reinterpret_cast<HitDetectEvaluateFn>(hitDetectEvaluateOriginal);
+    if (original == nullptr) {
+        FirstPersonBodyMod::getInstance().getSelf().getLogger().error(
+            "The original hit-detection function is unavailable."
+        );
+        return;
+    }
+
+    RenderedCameraState const cameraState = getRenderedCameraState();
+    glm::vec3 const offset = cameraState.offset;
+    auto* const currentPlayer = activeLocalPlayer.load(std::memory_order_relaxed);
+    bool const isCurrentPlayer = currentPlayer == &player;
+    bool const cameraIsPlayer = currentPlayer != nullptr && &cameraEntity == static_cast<Actor*>(currentPlayer);
+    bool const isFirstPerson = firstPersonView.load(std::memory_order_relaxed);
+    std::size_t const pickingIndex = isPicking ? 1 : 0;
+    if (!hitDetectInvocationLogged[pickingIndex].exchange(true, std::memory_order_relaxed)) {
+        FirstPersonBodyMod::getInstance().getSelf().getLogger().info(
+            "Hit-detection evaluate observed: picking={}, frameAlpha={}, enabled={}, firstPerson={}, "
+            "playerMatch={}, cameraIsPlayer={}, offset=({}, {}, {}).",
+            isPicking,
+            frameAlpha,
+            enabled.load(std::memory_order_relaxed),
+            isFirstPerson,
+            isCurrentPlayer,
+            cameraIsPlayer,
+            offset.x,
+            offset.y,
+            offset.z
+        );
+    }
+    if (!enabled.load(std::memory_order_relaxed) || !isFirstPerson || !isCurrentPlayer || !cameraIsPlayer
+        || !std::isfinite(offset.x) || !std::isfinite(offset.y)
+        || !std::isfinite(offset.z) || glm::length(offset) <= 0.001F) {
+        original(system, client, frameAlpha, cameraEntity, player, isPicking, hitResult, liquidHitResult);
+        return;
+    }
+
+    Vec3 const interpolatedPlayerPosition = player.getInterpolatedPosition(frameAlpha);
+    auto const vanillaOffsetComponent =
+        player.getEntityContext().tryGetComponent<VanillaOffsetComponent>();
+    static std::atomic<bool> vanillaOffsetComponentMissingLogged{false};
+    if (!vanillaOffsetComponent) {
+        if (!vanillaOffsetComponentMissingLogged.exchange(true, std::memory_order_relaxed)) {
+            FirstPersonBodyMod::getInstance().getSelf().getLogger().error(
+                "The local player has no VanillaOffsetComponent; camera-offset picking is unavailable."
+            );
+        }
+        original(system, client, frameAlpha, cameraEntity, player, isPicking, hitResult, liquidHitResult);
+        return;
+    }
+
+    float const offsetAlpha = std::clamp(frameAlpha, 0.0F, 1.0F);
+    Vec3 const previousVanillaOffset = vanillaOffsetComponent->mPreviousOffset.get();
+    Vec3 const currentVanillaOffset = vanillaOffsetComponent->mCurrentOffset.get();
+    Vec3 const vanillaCameraOffset{
+        previousVanillaOffset.x + (currentVanillaOffset.x - previousVanillaOffset.x) * offsetAlpha,
+        previousVanillaOffset.y + (currentVanillaOffset.y - previousVanillaOffset.y) * offsetAlpha,
+        previousVanillaOffset.z + (currentVanillaOffset.z - previousVanillaOffset.z) * offsetAlpha
+    };
+    Vec3 const vanillaCameraOrigin{
+        interpolatedPlayerPosition.x + vanillaCameraOffset.x,
+        interpolatedPlayerPosition.y + vanillaCameraOffset.y,
+        interpolatedPlayerPosition.z + vanillaCameraOffset.z
+    };
+    Vec3 const expectedRayOrigin{
+        vanillaCameraOrigin.x + offset.x,
+        vanillaCameraOrigin.y + offset.y,
+        vanillaCameraOrigin.z + offset.z
+    };
+    original(system, client, frameAlpha, cameraEntity, player, isPicking, hitResult, liquidHitResult);
+    auto* const blockSource = client.getRegion();
+    glm::vec3 rayDirection = cameraState.forward;
+    float const directionLength = glm::length(rayDirection);
+    constexpr float extraCameraOffsetReach = 2.5F;
+    float const range = (isPicking ? system->mPickRange : system->mInteractRange) + extraCameraOffsetReach;
+    if (cameraState.forwardValid && blockSource != nullptr
+        && std::isfinite(directionLength) && directionLength > 0.001F
+        && std::isfinite(range) && range > 0.0F) {
+        rayDirection /= directionLength;
+        Vec3 const rayEnd{
+            expectedRayOrigin.x + rayDirection.x * range,
+            expectedRayOrigin.y + rayDirection.y * range,
+            expectedRayOrigin.z + rayDirection.z * range
+        };
+        int const maxDistance = static_cast<int>(std::ceil(range));
+        auto const shouldCheckBlock = [](BlockSource const&, Block const&, bool) { return true; };
+        HitResult const originalHit = hitResult;
+        HitResult cameraHit = blockSource->clip(
+            expectedRayOrigin,
+            rayEnd,
+            false,
+            ShapeType::Outline,
+            maxDistance,
+            false,
+            false,
+            &player,
+            shouldCheckBlock,
+            false
+        );
+        HitResult cameraLiquidHit = blockSource->clip(
+            expectedRayOrigin,
+            rayEnd,
+            true,
+            ShapeType::Outline,
+            maxDistance,
+            false,
+            false,
+            &player,
+            shouldCheckBlock,
+            true
+        );
+        Actor* const originalEntity = originalHit.mType == HitResultType::Entity ? originalHit.getEntity() : nullptr;
+        if (originalEntity != nullptr) {
+            AABBHitResult const entityIntersection = originalHit.mEntityAABB.clip(expectedRayOrigin, rayEnd);
+            float const blockDistance = cameraHit.mType == HitResultType::Tile
+                ? glm::length(glm::vec3{
+                      cameraHit.mPos.x - expectedRayOrigin.x,
+                      cameraHit.mPos.y - expectedRayOrigin.y,
+                      cameraHit.mPos.z - expectedRayOrigin.z
+                  })
+                : range + 1.0F;
+            float const entityDistance = entityIntersection.mIsHit
+                ? glm::length(glm::vec3{
+                      entityIntersection.mPos.x - expectedRayOrigin.x,
+                      entityIntersection.mPos.y - expectedRayOrigin.y,
+                      entityIntersection.mPos.z - expectedRayOrigin.z
+                  })
+                : range + 1.0F;
+            if (entityIntersection.mIsHit && entityDistance < blockDistance) {
+                cameraHit = HitResult(
+                    expectedRayOrigin,
+                    Vec3{rayDirection.x * range, rayDirection.y * range, rayDirection.z * range},
+                    *originalEntity,
+                    entityIntersection.mPos,
+                    originalHit.mEntityAABB
+                );
+            }
+        }
+        hitResult = cameraHit;
+        liquidHitResult = cameraLiquidHit;
+        if (isPicking) {
+            publishCameraPickTarget(cameraHit);
+        }
+    }
+    if (!hitDetectOffsetLogged[pickingIndex].exchange(true, std::memory_order_relaxed)) {
+        FirstPersonBodyMod::getInstance().getSelf().getLogger().info(
+            "Hit-detection camera ray observed: picking={}, frameAlpha={}, range={}, expectedOrigin=({}, {}, {}), "
+            "playerOrigin=({}, {}, {}), vanillaCameraOffset=({}, {}, {}), resultStart=({}, {}, {}), "
+            "hitType={}, liquidHitType={}.",
+            isPicking,
+            frameAlpha,
+            range,
+            expectedRayOrigin.x,
+            expectedRayOrigin.y,
+            expectedRayOrigin.z,
+            interpolatedPlayerPosition.x,
+            interpolatedPlayerPosition.y,
+            interpolatedPlayerPosition.z,
+            vanillaCameraOffset.x,
+            vanillaCameraOffset.y,
+            vanillaCameraOffset.z,
+            hitResult.mStartPos.x,
+            hitResult.mStartPos.y,
+            hitResult.mStartPos.z,
+            static_cast<int>(hitResult.mType),
+            static_cast<int>(liquidHitResult.mType)
+        );
+    }
+
+    if (isPicking) {
+        bool logPickTrace = false;
+        auto const now = std::chrono::steady_clock::now();
+        {
+            std::lock_guard lock(hitDetectPickTraceMutex);
+            if (!hitDetectPickTraceInitialized
+                || glm::length(offset - hitDetectPickTraceOffset) > 0.005F) {
+                hitDetectPickTraceOffset = offset;
+                hitDetectPickTraceChangedAt = now;
+                hitDetectPickTraceInitialized = true;
+                hitDetectPickTracePending = true;
+            } else if (hitDetectPickTracePending
+                       && std::chrono::duration<float>(now - hitDetectPickTraceChangedAt).count() >= 0.5F) {
+                hitDetectPickTracePending = false;
+                logPickTrace = true;
+            }
+        }
+
+        if (logPickTrace) {
+            glm::vec3 rayDirection{
+                hitResult.mRayDir.x,
+                hitResult.mRayDir.y,
+                hitResult.mRayDir.z
+            };
+            float const rayDirectionLength = glm::length(rayDirection);
+            if (rayDirectionLength > 0.001F) {
+                rayDirection /= rayDirectionLength;
+            }
+            float const directionAlignment = cameraState.forwardValid
+                ? glm::dot(rayDirection, cameraState.forward)
+                : 0.0F;
+            FirstPersonBodyMod::getInstance().getSelf().getLogger().info(
+                "Stable pick result: offset=({}, {}, {}), frameAlpha={}, expectedOrigin=({}, {}, {}), "
+                "rayStart=({}, {}, {}), viewForward=({}, {}, {}), rayDirUnit=({}, {}, {}), "
+                "directionDot={}, type={}, block={}, hitPos=({}, {}, {}).",
+                offset.x,
+                offset.y,
+                offset.z,
+                frameAlpha,
+                expectedRayOrigin.x,
+                expectedRayOrigin.y,
+                expectedRayOrigin.z,
+                hitResult.mStartPos.x,
+                hitResult.mStartPos.y,
+                hitResult.mStartPos.z,
+                cameraState.forward.x,
+                cameraState.forward.y,
+                cameraState.forward.z,
+                rayDirection.x,
+                rayDirection.y,
+                rayDirection.z,
+                directionAlignment,
+                static_cast<int>(hitResult.mType),
+                hitResult.mBlock.toString(),
+                hitResult.mPos.x,
+                hitResult.mPos.y,
+                hitResult.mPos.z
+            );
+        }
+    }
+}
+
+LL_TYPE_INSTANCE_HOOK(
+    GameModeCameraOffsetStartDestroyBlockHook,
+    ll::memory::HookPriority::High,
+    GameMode,
+    &GameMode::$startDestroyBlock,
+    bool,
+    BlockPos const& pos,
+    uchar face,
+    bool& hasDestroyedBlock
+) {
+    auto const cameraTarget = getRecentCameraPickTarget();
+    if (cameraTarget) {
+        logCameraActionTarget("start", pos, face, *cameraTarget);
+        return origin(cameraTarget->block, cameraTarget->face, hasDestroyedBlock);
+    }
+    return origin(pos, face, hasDestroyedBlock);
+}
+
+LL_TYPE_INSTANCE_HOOK(
+    SurvivalModeCameraOffsetStartDestroyBlockHook,
+    ll::memory::HookPriority::High,
+    SurvivalMode,
+    &SurvivalMode::$startDestroyBlock,
+    bool,
+    BlockPos const& pos,
+    uchar face,
+    bool& hasDestroyedBlock
+) {
+    auto const cameraTarget = getRecentCameraPickTarget();
+    if (cameraTarget) {
+        logCameraActionTarget("survival-start", pos, face, *cameraTarget);
+        return origin(cameraTarget->block, cameraTarget->face, hasDestroyedBlock);
+    }
+    return origin(pos, face, hasDestroyedBlock);
+}
+
+LL_TYPE_INSTANCE_HOOK(
+    GameModeCameraOffsetContinueDestroyBlockHook,
+    ll::memory::HookPriority::High,
+    GameMode,
+    &GameMode::$continueDestroyBlock,
+    bool,
+    BlockPos const& pos,
+    uchar face,
+    Vec3 const& playerPos,
+    bool& hasDestroyedBlock
+) {
+    auto const cameraTarget = getRecentCameraPickTarget();
+    if (cameraTarget) {
+        logCameraActionTarget("continue", pos, face, *cameraTarget);
+        return origin(cameraTarget->block, cameraTarget->face, playerPos, hasDestroyedBlock);
+    }
+    return origin(pos, face, playerPos, hasDestroyedBlock);
+}
+
+LL_TYPE_INSTANCE_HOOK(
+    GameModeCameraOffsetStopDestroyBlockHook,
+    ll::memory::HookPriority::High,
+    GameMode,
+    &GameMode::$stopDestroyBlock,
+    void,
+    BlockPos const& pos
+) {
+    auto const cameraTarget = getRecentCameraPickTarget();
+    if (cameraTarget) {
+        origin(cameraTarget->block);
+        return;
+    }
+    origin(pos);
+}
+
+LL_TYPE_INSTANCE_HOOK(
+    CameraOffsetBlockOutlineHook,
+    ll::memory::HookPriority::High,
+    LevelRendererPlayer,
+    &LevelRendererPlayer::_renderOutlineSelection,
+    void,
+    BaseActorRenderContext& renderContext,
+    Block const& block,
+    BlockSource& region,
+    BlockPos const& pos
+) {
+    auto const cameraTarget = getRecentCameraPickTarget();
+    if (cameraTarget) {
+        Block const& targetBlock = region.getBlock(cameraTarget->block);
+        origin(renderContext, targetBlock, region, cameraTarget->block);
+        return;
+    }
+    origin(renderContext, block, region, pos);
+}
+
+bool installCameraSelectionRenderHooks() {
+    if (cameraSelectionRenderHooksInstalled) {
+        return true;
+    }
+    if (CameraOffsetBlockOutlineHook::hook() != 0) {
+        FirstPersonBodyMod::getInstance().getSelf().getLogger().error(
+            "Could not install the camera-target block-outline hook."
+        );
+        return false;
+    }
+    cameraSelectionRenderHooksInstalled = true;
+    FirstPersonBodyMod::getInstance().getSelf().getLogger().info(
+        "Camera-target block selection render hooks installed."
+    );
+    return true;
+}
+
+bool removeCameraSelectionRenderHooks() {
+    if (!cameraSelectionRenderHooksInstalled) {
+        return true;
+    }
+    bool const removed = CameraOffsetBlockOutlineHook::unhook();
+    if (removed) {
+        cameraSelectionRenderHooksInstalled = false;
+    }
+    return removed;
+}
+
+bool installCameraInteractionHooks() {
+    if (cameraInteractionHooksInstalled) {
+        return true;
+    }
+
+    if (GameModeCameraOffsetStartDestroyBlockHook::hook() != 0) {
+        FirstPersonBodyMod::getInstance().getSelf().getLogger().error(
+            "Could not install the GameMode block-start hook."
+        );
+        return false;
+    }
+    if (SurvivalModeCameraOffsetStartDestroyBlockHook::hook() != 0) {
+        FirstPersonBodyMod::getInstance().getSelf().getLogger().error(
+            "Could not install the SurvivalMode block-start hook."
+        );
+        if (!GameModeCameraOffsetStartDestroyBlockHook::unhook()) {
+            FirstPersonBodyMod::getInstance().getSelf().getLogger().error(
+                "Could not roll back the GameMode block-start hook."
+            );
+        }
+        return false;
+    }
+    if (GameModeCameraOffsetContinueDestroyBlockHook::hook() != 0) {
+        FirstPersonBodyMod::getInstance().getSelf().getLogger().error(
+            "Could not install the GameMode block-continue hook."
+        );
+        if (!SurvivalModeCameraOffsetStartDestroyBlockHook::unhook()) {
+            FirstPersonBodyMod::getInstance().getSelf().getLogger().error(
+                "Could not roll back the SurvivalMode block-start hook."
+            );
+        }
+        if (!GameModeCameraOffsetStartDestroyBlockHook::unhook()) {
+            FirstPersonBodyMod::getInstance().getSelf().getLogger().error(
+                "Could not roll back the GameMode block-start hook."
+            );
+        }
+        return false;
+    }
+    if (GameModeCameraOffsetStopDestroyBlockHook::hook() != 0) {
+        FirstPersonBodyMod::getInstance().getSelf().getLogger().error(
+            "Could not install the GameMode block-stop hook."
+        );
+        if (!GameModeCameraOffsetContinueDestroyBlockHook::unhook()) {
+            FirstPersonBodyMod::getInstance().getSelf().getLogger().error(
+                "Could not roll back the GameMode block-continue hook."
+            );
+        }
+        if (!SurvivalModeCameraOffsetStartDestroyBlockHook::unhook()) {
+            FirstPersonBodyMod::getInstance().getSelf().getLogger().error(
+                "Could not roll back the SurvivalMode block-start hook."
+            );
+        }
+        if (!GameModeCameraOffsetStartDestroyBlockHook::unhook()) {
+            FirstPersonBodyMod::getInstance().getSelf().getLogger().error(
+                "Could not roll back the GameMode block-start hook."
+            );
+        }
+        return false;
+    }
+
+    cameraInteractionHooksInstalled = true;
+    FirstPersonBodyMod::getInstance().getSelf().getLogger().info(
+        "Camera-offset split-control block interaction hooks installed."
+    );
+    return true;
+}
+
+bool removeCameraInteractionHooks() {
+    if (!cameraInteractionHooksInstalled) {
+        return true;
+    }
+
+    bool const stopRemoved = GameModeCameraOffsetStopDestroyBlockHook::unhook();
+    bool const continueRemoved = GameModeCameraOffsetContinueDestroyBlockHook::unhook();
+    bool const survivalStartRemoved = SurvivalModeCameraOffsetStartDestroyBlockHook::unhook();
+    bool const startRemoved = GameModeCameraOffsetStartDestroyBlockHook::unhook();
+    bool const removed = stopRemoved && continueRemoved && survivalStartRemoved && startRemoved;
+    if (removed) {
+        cameraInteractionHooksInstalled = false;
+    }
+    return removed;
+}
+
+__declspec(noinline) void hitDetectEvaluateVtableProbe(
+    HitDetectSystem* system,
+    IClientInstance& client,
+    float frameAlpha,
+    Actor& cameraEntity,
+    LocalPlayer& player,
+    bool isPicking,
+    HitResult& hitResult,
+    HitResult& liquidHitResult
+) {
+    system->_evaluateType(client, frameAlpha, cameraEntity, player, isPicking, hitResult, liquidHitResult);
+}
+
+std::optional<std::size_t> hitDetectEvaluateVtableSlot() {
+    auto const* code = static_cast<std::uint8_t const*>(
+        ll::memory::toFuncPtr(&hitDetectEvaluateVtableProbe)
+    );
+    if (code == nullptr) {
+        return std::nullopt;
+    }
+
+    for (std::size_t i = 0; i < 4 && code[0] == 0xE9; ++i) {
+        std::int32_t relativeOffset{};
+        std::memcpy(&relativeOffset, code + 1, sizeof(relativeOffset));
+        code += 5 + relativeOffset;
+    }
+
+    for (std::size_t i = 0; i + 7 <= 32; ++i) {
+        if (code[i] != 0x48 || code[i + 1] != 0x8B || code[i + 2] != 0x01 || code[i + 3] != 0x48) {
+            continue;
+        }
+
+        if (code[i + 4] == 0xFF && code[i + 5] == 0x60) {
+            auto const byteOffset = static_cast<std::int8_t>(code[i + 6]);
+            if (byteOffset >= 0 && byteOffset % static_cast<std::int8_t>(sizeof(void*)) == 0) {
+                return static_cast<std::size_t>(byteOffset) / sizeof(void*);
+            }
+        }
+        if (i + 10 <= 32 && code[i + 4] == 0x8B && code[i + 5] == 0x80) {
+            std::int32_t byteOffset{};
+            std::memcpy(&byteOffset, code + i + 6, sizeof(byteOffset));
+            if (byteOffset >= 0 && byteOffset % static_cast<std::int32_t>(sizeof(void*)) == 0) {
+                return static_cast<std::size_t>(byteOffset) / sizeof(void*);
+            }
+        }
+    }
+    return ll::memory::getVtableIndex(ll::memory::toFuncPtr(&hitDetectEvaluateVtableProbe));
+}
+
+bool installHitDetectCameraOffsetHook(HitDetectSystem* system) {
+    if (system == nullptr) {
+        return false;
+    }
+
+    std::lock_guard lock(hitDetectHookMutex);
+    if (hitDetectHookInstalled) {
+        return true;
+    }
+    if (hitDetectHookAttempted) {
+        return false;
+    }
+    hitDetectHookAttempted = true;
+
+    auto const vtableIndex = hitDetectEvaluateVtableSlot();
+    if (!vtableIndex) {
+        FirstPersonBodyMod::getInstance().getSelf().getLogger().error(
+            "Could not determine the hit-detection vtable slot."
+        );
+        return false;
+    }
+
+    auto const vtable = *reinterpret_cast<ll::memory::FuncPtr**>(system);
+    hitDetectEvaluateTarget = vtable[*vtableIndex];
+    if (hitDetectEvaluateTarget == nullptr
+        || ll::memory::hook(
+               hitDetectEvaluateTarget,
+               reinterpret_cast<ll::memory::FuncPtr>(&hitDetectCameraOffsetDetour),
+               &hitDetectEvaluateOriginal,
+               ll::memory::HookPriority::High
+           )
+            != 0) {
+        hitDetectEvaluateTarget = nullptr;
+        hitDetectEvaluateOriginal = nullptr;
+        FirstPersonBodyMod::getInstance().getSelf().getLogger().error(
+            "Could not install the camera-offset hit-detection hook."
+        );
+        return false;
+    }
+
+    hitDetectHookInstalled = true;
+    FirstPersonBodyMod::getInstance().getSelf().getLogger().info(
+        "Camera-offset hit-detection hook installed at vtable slot {}.",
+        *vtableIndex
+    );
+    return true;
+}
+
+bool removeHitDetectCameraOffsetHook() {
+    std::lock_guard lock(hitDetectHookMutex);
+    if (!hitDetectHookInstalled) {
+        hitDetectHookAttempted = false;
+        return true;
+    }
+
+    bool const removed = ll::memory::unhook(
+        hitDetectEvaluateTarget,
+        reinterpret_cast<ll::memory::FuncPtr>(&hitDetectCameraOffsetDetour)
+    );
+    if (removed) {
+        hitDetectEvaluateTarget = nullptr;
+        hitDetectEvaluateOriginal = nullptr;
+        hitDetectHookAttempted = false;
+        hitDetectHookInstalled = false;
+    }
+    return removed;
+}
+
 LL_TYPE_INSTANCE_HOOK(
     FirstPersonViewHook,
     ll::memory::HookPriority::High,
@@ -736,6 +1347,7 @@ LL_TYPE_INSTANCE_HOOK(
     bool isFirstPerson =
         perspective == static_cast<int>(SharedTypes::v1_21_100::PlayerViewMode::FirstPerson);
     if (isFirstPerson && player != nullptr) {
+        installHitDetectCameraOffsetHook(mClientInstance.getHitDetectSystem());
         glm::vec3 viewDirection = camera.mForward.get();
         float viewY = viewDirection.y;
         float viewLength = glm::length(viewDirection);
@@ -804,50 +1416,43 @@ LL_TYPE_INSTANCE_HOOK(
         }
         auto settings = FirstPersonBodyMod::getInstance().getSettings();
         CameraPosition const& selectedPosition = settings.cameraPositions[static_cast<std::size_t>(cameraMode)];
-        CameraOffset requestedOffset{selectedPosition.vertical, selectedPosition.forward, selectedPosition.left};
+        CameraOffset requestedOffset{
+            selectedPosition.vertical,
+            selectedPosition.forward,
+            selectedPosition.left
+        };
         auto const now = std::chrono::steady_clock::now();
         CameraOffset offset = smoothCameraOffset(requestedOffset, now);
-        glm::vec3 forwardOffset{0.0f};
-        if (std::abs(offset.forward) > 0.001f && viewLength > 0.001f) {
-            glm::vec3 horizontalForward = viewDirection;
-            horizontalForward.y = 0.0f;
-            float horizontalForwardLength = glm::length(horizontalForward);
-            if (horizontalForwardLength > 0.001f) {
-                forwardOffset = horizontalForward * (offset.forward / horizontalForwardLength);
-            }
-            if (player->isGliding() || player->isSwimming()) {
-                forwardOffset.y = 0.0f;
-            } else {
-                forwardOffset.y = std::clamp(viewDirection.y * offset.forward, -0.1f, 0.1f);
-            }
-        }
         glm::vec3 right = camera.mRight.get();
         right.y = 0.0f;
         float rightLength = std::sqrt(right.x * right.x + right.z * right.z);
+        glm::vec3 horizontalRight{0.0f};
+        glm::vec3 horizontalForward{0.0f};
+        if (rightLength > 0.001f) {
+            horizontalRight = right / rightLength;
+            horizontalForward = glm::cross(glm::vec3{0.0f, 1.0f, 0.0f}, horizontalRight);
+            glm::vec3 viewHorizontal{viewDirection.x, 0.0f, viewDirection.z};
+            float const viewHorizontalLength = glm::length(viewHorizontal);
+            if (viewHorizontalLength > 0.1f) {
+                viewHorizontal /= viewHorizontalLength;
+                if (glm::dot(horizontalForward, viewHorizontal) < 0.0f) {
+                    horizontalForward = -horizontalForward;
+                }
+            }
+        }
+        glm::vec3 forwardOffset{0.0f};
+        if (std::abs(offset.forward) > 0.001f && rightLength > 0.001f) {
+            forwardOffset = horizontalForward * offset.forward;
+        }
         glm::vec3 leftOffset{0.0f};
         if (std::abs(offset.left) > 0.001f && rightLength > 0.001f) {
-            leftOffset = right * (-offset.left / rightLength);
+            leftOffset = horizontalRight * offset.left;
         }
         glm::vec3 worldOffset{
             forwardOffset.x + leftOffset.x,
             forwardOffset.y + offset.vertical + leftOffset.y,
             forwardOffset.z + leftOffset.z
         };
-        glm::vec3 const requestedWorldOffset = worldOffset;
-        float const requestedWorldOffsetLength = glm::length(requestedWorldOffset);
-        glm::vec3 const clampedWorldOffset = settings.cameraCollision
-            ? clampCameraOffsetToBlocks(*player, camera, requestedWorldOffset)
-            : requestedWorldOffset;
-        if (requestedWorldOffsetLength > 0.001F) {
-            float const collisionScale = std::clamp(
-                glm::length(clampedWorldOffset) / requestedWorldOffsetLength,
-                0.0F,
-                1.0F
-            );
-            worldOffset = requestedWorldOffset * smoothCameraCollisionScale(collisionScale, now);
-        } else {
-            worldOffset = clampedWorldOffset;
-        }
         bool const diagnosticChanged =
             cameraMode != lastDiagnosticCameraMode
             || requestedOffset.vertical != lastDiagnosticRequestedOffset.vertical
@@ -875,6 +1480,7 @@ LL_TYPE_INSTANCE_HOOK(
             cameraDiagnosticPending = false;
         }
         if (camera.viewMatrixStack->stack->empty()) {
+            setRenderedCameraWorldOffset(glm::vec3{0.0f});
             if (!cameraViewStackMissingLogged.exchange(true, std::memory_order_relaxed)) {
                 FirstPersonBodyMod::getInstance().getSelf().getLogger().error(
                     "Could not apply the first-person camera offset: view matrix stack is empty."
@@ -887,6 +1493,7 @@ LL_TYPE_INSTANCE_HOOK(
             viewMatrix[3] += glm::vec4{cameraSpaceOffset, 0.0f};
             camera.updateViewMatrixDependencies();
             camera.mPosition = cameraPosition + worldOffset;
+            setRenderedCameraState(worldOffset, viewDirection);
             (*mRenderingParameters).mView = viewMatrix;
         }
     } else {
@@ -947,29 +1554,105 @@ bool FirstPersonBodyMod::load() {
                 });
             }
         }
+        if (version == 7) {
+            positions = data.find("cameraPositions");
+            auto basePositions = data.find("cameraBasePositions");
+            if (positions != data.end() && positions->is_array()
+                && basePositions != data.end() && basePositions->is_array()) {
+                for (std::size_t i = 0; i < cameraModeCount; ++i) {
+                    if (i >= positions->size() || i >= basePositions->size()
+                        || !(*positions)[i].is_object() || !(*basePositions)[i].is_object()) {
+                        continue;
+                    }
+                    for (char const* axis : {"vertical", "forward", "left"}) {
+                        float const adjustment = (*positions)[i].value(axis, 0.0F);
+                        float const baseline = (*basePositions)[i].value(axis, 0.0F);
+                        (*positions)[i][axis] = adjustment + baseline;
+                    }
+                }
+            }
+        }
+        if (version == 7 || version == 8) {
+            positions = data.find("cameraPositions");
+            if (positions != data.end() && positions->is_array()) {
+                for (std::size_t i = 0; i < cameraModeCount && i < positions->size(); ++i) {
+                    if (!(*positions)[i].is_object()) {
+                        continue;
+                    }
+                    auto& position = (*positions)[i];
+                    bool const isZero =
+                        std::abs(position.value("vertical", 0.0F)) <= 0.0001F
+                        && std::abs(position.value("forward", 0.0F)) <= 0.0001F
+                        && std::abs(position.value("left", 0.0F)) <= 0.0001F;
+                    if (isZero) {
+                        auto const& defaults = config.cameraPositions[i];
+                        position["vertical"] = defaults.vertical;
+                        position["forward"] = defaults.forward;
+                        position["left"] = defaults.left;
+                    }
+                }
+            }
+        }
+        if (version < 13) {
+            positions = data.find("cameraPositions");
+            if (positions != data.end() && positions->is_array()) {
+                auto updateLegacyTemplate = [&](CameraMode mode, CameraPosition oldPosition) {
+                    std::size_t const index = static_cast<std::size_t>(mode);
+                    if (index >= positions->size() || !(*positions)[index].is_object()) {
+                        return;
+                    }
+                    auto& savedPosition = (*positions)[index];
+                    CameraPosition const& newPosition = config.cameraPositions[index];
+                    auto migrateAxis = [&](char const* axis, float oldValue, float newValue) {
+                        if (std::abs(savedPosition.value(axis, 0.0F) - oldValue) <= 0.0001F) {
+                            savedPosition[axis] = newValue;
+                        }
+                    };
+                    migrateAxis("vertical", oldPosition.vertical, newPosition.vertical);
+                    migrateAxis("forward", oldPosition.forward, newPosition.forward);
+                    migrateAxis("left", oldPosition.left, newPosition.left);
+                };
+                updateLegacyTemplate(CameraMode::Elytra, {-0.3F, 1.3F, 0.0F});
+                updateLegacyTemplate(CameraMode::Bow, {0.0F, -0.5F, 0.6F});
+                if (version <= 10) {
+                    updateLegacyTemplate(CameraMode::Crossbow, {0.3F, 0.0F, 0.0F});
+                } else {
+                    updateLegacyTemplate(CameraMode::Crossbow, {0.3F, 0.4F, -0.4F});
+                }
+            }
+        }
+        data.erase("cameraBasePositions");
+        data.erase("cameraCollision");
         return ll::config::defaultConfigUpdater(config, data);
     };
     bool needsSave = !ll::config::loadConfig(mConfig, sourceConfigPath, migrateConfig);
     needsSave = needsSave || migrateLegacyConfig;
 
-    needsSave = needsSave || mConfig.version != 5;
-    mConfig.version = 5;
-    if (mConfig.menuKey < 1 || mConfig.menuKey > 0xff) {
+    needsSave = needsSave || mConfig.version != 13;
+    mConfig.version = 13;
+    if (mConfig.menuKey < 0) {
         mConfig.menuKey = 0x76;
         needsSave = true;
     }
-    for (auto& position : mConfig.cameraPositions) {
-        auto normalize = [&needsSave](float& value) {
-            float normalized = std::clamp(std::isfinite(value) ? value : 0.0F, -3.0F, 3.0F);
-            if (normalized != value) {
-                needsSave = true;
-                value = normalized;
-            }
-        };
-        normalize(position.vertical);
-        normalize(position.forward);
-        normalize(position.left);
+    if (mConfig.uiThemeColor < 0 || mConfig.uiThemeColor >= 8) {
+        mConfig.uiThemeColor = 0;
+        needsSave = true;
     }
+    auto normalizePositions = [&needsSave](auto& positions) {
+        for (auto& position : positions) {
+            auto normalize = [&needsSave](float& value) {
+                float normalized = std::clamp(std::isfinite(value) ? value : 0.0F, -3.0F, 3.0F);
+                if (normalized != value) {
+                    needsSave = true;
+                    value = normalized;
+                }
+            };
+            normalize(position.vertical);
+            normalize(position.forward);
+            normalize(position.left);
+        }
+    };
+    normalizePositions(mConfig.cameraPositions);
     if (needsSave && !ll::config::saveConfig(mConfig, configPath)) {
         getSelf().getLogger().error("Failed to save Better First Person configuration.");
         return false;
@@ -985,15 +1668,21 @@ FirstPersonBodyConfig FirstPersonBodyMod::getSettings() const {
 }
 
 void FirstPersonBodyMod::updateSettings(FirstPersonBodyConfig settings, bool persist) {
-    settings.version = 5;
-    if (settings.menuKey < 1 || settings.menuKey > 0xff) {
+    settings.version = 13;
+    if (settings.menuKey < 0) {
         settings.menuKey = 0x76;
     }
-    for (auto& position : settings.cameraPositions) {
-        position.vertical = std::clamp(std::isfinite(position.vertical) ? position.vertical : 0.0F, -3.0F, 3.0F);
-        position.forward = std::clamp(std::isfinite(position.forward) ? position.forward : 0.0F, -3.0F, 3.0F);
-        position.left = std::clamp(std::isfinite(position.left) ? position.left : 0.0F, -3.0F, 3.0F);
+    if (settings.uiThemeColor < 0 || settings.uiThemeColor >= 8) {
+        settings.uiThemeColor = 0;
     }
+    auto normalizePositions = [](auto& positions) {
+        for (auto& position : positions) {
+            position.vertical = std::clamp(std::isfinite(position.vertical) ? position.vertical : 0.0F, -3.0F, 3.0F);
+            position.forward = std::clamp(std::isfinite(position.forward) ? position.forward : 0.0F, -3.0F, 3.0F);
+            position.left = std::clamp(std::isfinite(position.left) ? position.left : 0.0F, -3.0F, 3.0F);
+        }
+    };
+    normalizePositions(settings.cameraPositions);
     {
         std::lock_guard lock(mConfigMutex);
         mConfig = settings;
@@ -1078,6 +1767,16 @@ bool FirstPersonBodyMod::enable() {
         }
         return false;
     }
+    if (!installCameraInteractionHooks()) {
+        getSelf().getLogger().error(
+            "Camera-offset split-control block interactions will remain vanilla."
+        );
+    }
+    if (!installCameraSelectionRenderHooks()) {
+        getSelf().getLogger().error(
+            "Camera-offset block selection visuals will remain vanilla."
+        );
+    }
     mHookInstalled = true;
     if (!settings_menu::start()) {
         getSelf().getLogger().error("Failed to start the mouse-driven camera settings menu.");
@@ -1088,14 +1787,19 @@ bool FirstPersonBodyMod::enable() {
 bool FirstPersonBodyMod::disable() {
     settings_menu::stop();
     if (mHookInstalled) {
+        bool hitDetectHookRemoved = removeHitDetectCameraOffsetHook();
+        bool cameraInteractionHooksRemoved = removeCameraInteractionHooks();
+        bool cameraSelectionRenderHooksRemoved = removeCameraSelectionRenderHooks();
         bool cameraHookRemoved = FirstPersonViewHook::unhook();
         bool itemHookRemoved = VanillaFirstPersonItemsHook::unhook();
         bool ditheringHookRemoved = FirstPersonDitheringHook::unhook();
         bool legacyHeadHookRemoved = HideFirstPersonHeadHook::unhook();
         bool v2HeadHookRemoved = DataDrivenRendererV2ActorSubmitHook::unhook();
         bool v2FrameHookRemoved = DataDrivenRendererV2FrameHook::unhook();
-        if (!cameraHookRemoved || !itemHookRemoved || !ditheringHookRemoved || !legacyHeadHookRemoved
-            || !v2HeadHookRemoved || !v2FrameHookRemoved) {
+        if (!hitDetectHookRemoved || !cameraInteractionHooksRemoved || !cameraSelectionRenderHooksRemoved
+            || !cameraHookRemoved
+            || !itemHookRemoved || !ditheringHookRemoved
+            || !legacyHeadHookRemoved || !v2HeadHookRemoved || !v2FrameHookRemoved) {
             getSelf().getLogger().error("Failed to remove one or more Better First Person hooks.");
             return false;
         }
@@ -1103,6 +1807,7 @@ bool FirstPersonBodyMod::disable() {
     }
     mHookInstalled = false;
     firstPersonView.store(false, std::memory_order_relaxed);
+    setRenderedCameraWorldOffset(glm::vec3{0.0f});
     if (!removeRenderPlayerModelHook()) {
         getSelf().getLogger().error("Failed to remove the local player model visibility hook.");
         return false;

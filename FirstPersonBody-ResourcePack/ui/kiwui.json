@@ -1,0 +1,36 @@
+{
+  "namespace": "kiwui",
+  "theme_src": {
+    "type": "panel",
+    "size": [0, 0],
+    "anchor_from": "top_left",
+    "anchor_to": "top_left",
+    "property_bag": {
+      "#kiwui_c0": [1, 0.549, 0.706, 1],
+      "#kiwui_c1": [0.431, 0.686, 1, 1],
+      "#kiwui_c2": [0.353, 0.882, 0.549, 1],
+      "#kiwui_c3": [0.725, 0.549, 1, 1],
+      "#kiwui_c4": [1, 0.725, 0.314, 1],
+      "#kiwui_c5": [1, 0.373, 0.373, 1],
+      "#kiwui_c6": [0.353, 0.902, 0.882, 1],
+      "#kiwui_c7": [0.765, 0.765, 0.824, 1]
+    }
+  },
+  "tint": {
+    "type": "image",
+    "color": "#color",
+    "keep_ratio": false,
+    "anchor_from": "top_left",
+    "anchor_to": "top_left",
+    "bindings": [
+      {
+        "binding_type": "view",
+        "source_control_name": "kiwui_theme",
+        "source_property_name": "#kiwui_color",
+        "target_property_name": "#color",
+        "binding_condition": "always_when_visible"
+      }
+    ],
+    "size": ["100%", "100%"]
+  }
+}

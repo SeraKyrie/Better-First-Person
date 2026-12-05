@@ -1,0 +1,10 @@
+{
+  "ui_defs": [
+    "ui/_global_variables.json",
+    "ui/ui_common.json",
+    "ui/kxm_menu.json",
+    "ui/kiwui.json",
+    "ui/kxm_modal.json",
+    "ui/hud_screen.json"
+  ]
+}

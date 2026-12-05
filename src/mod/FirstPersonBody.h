@@ -29,18 +29,18 @@ enum class CameraMode : std::size_t {
 inline constexpr std::size_t cameraModeCount = static_cast<std::size_t>(CameraMode::Count);
 
 struct FirstPersonBodyConfig {
-    int  version = 5;
+    int  version = 13;
     bool enabled = true;
     int  menuKey = 0x76;
-    bool cameraCollision = true;
+    int  uiThemeColor = 0;
     std::array<CameraPosition, cameraModeCount> cameraPositions{{
         {0.0F, 0.4F, 0.0F},
-        {0.0F, 0.4F, 0.0F},
+        {0.1F, 0.5F, 0.0F},
         {0.1F, 0.0F, 0.0F},
         {0.1F, 0.4F, 0.0F},
         {0.0F, 0.75F, 0.0F},
         {-0.3F, 2.1F, 0.0F},
-        {0.0F, -0.1F, 0.6F},
+        {0.0F, 0.0F, -0.4F},
         {0.3F, 0.4F, 0.0F}
     }};
 };
