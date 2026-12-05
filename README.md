@@ -79,9 +79,10 @@ The client mod is generated under `bin/FirstPersonBody/`.
 
 ## Install
 
-The single GitHub release ZIP contains the `FirstPersonBody/` mod folder and is
-the package referenced by Lip. Install it through Lip, or extract
-`FirstPersonBody/` into the LeviLamina instance's `mods/` directory manually.
+The single GitHub release ZIP contains the mod files at its root for
+LeviLauncher and also inside `FirstPersonBody/` for Lip. Install through either
+manager. For manual installation, extract the archive and copy its
+`FirstPersonBody/` folder into the LeviLamina instance's `mods/` directory.
 Back up the instance first and remove the mod if the client crashes or renders
 incorrectly. The mod and bundled resource pack are installed together; do not
 import the standalone `.mcpack`. The pack is activated globally and may

@@ -5,6 +5,12 @@ All notable changes to Better First Person will be documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.1.2] - 2026-12-05
+
+### Fixed
+
+- Made the single release ZIP compatible with both Lip and LeviLauncher by including the mod files at the archive root and in the `FirstPersonBody/` folder.
+
 ## [1.1.1] - 2026-12-05
 
 ### Changed
