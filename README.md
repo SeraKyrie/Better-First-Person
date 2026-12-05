@@ -79,19 +79,12 @@ The client mod is generated under `bin/FirstPersonBody/`.
 
 ## Install
 
-Copy the `FirstPersonBody` output folder into the LeviLamina instance's
-`mods` directory. Back up the instance first and remove the mod if the client
-crashes or renders incorrectly. The mod and its bundled resource pack are
-installed together; do not import the standalone `.mcpack`. The pack is
-activated globally and may conflict with other packs that replace the player
-render controller. If an older FirstPersonBody pack is already active in a
-world, remove that old entry once.
-
-To install through LeviLauncher, open the instance's **Mods** page, select
-**Manage Mods**, then **Import ZIP** and choose the client ZIP. Its root
-`manifest.json` is the LeviLamina mod manifest; the resource-pack manifest is
-nested under `resource_packs/FirstPersonBody/`.
-
-The GitHub release also provides a Lip-specific ZIP with a top-level
-`FirstPersonBody/` folder. Lip uses that asset to install the mod into
-`mods/FirstPersonBody/`; use the root-manifest ZIP for LeviLauncher imports.
+The single GitHub release ZIP contains the `FirstPersonBody/` mod folder and is
+the package referenced by Lip. Install it through Lip, or extract
+`FirstPersonBody/` into the LeviLamina instance's `mods/` directory manually.
+Back up the instance first and remove the mod if the client crashes or renders
+incorrectly. The mod and bundled resource pack are installed together; do not
+import the standalone `.mcpack`. The pack is activated globally and may
+conflict with other packs that replace the player render controller. If an
+older FirstPersonBody pack is already active in a world, remove that old entry
+once.
