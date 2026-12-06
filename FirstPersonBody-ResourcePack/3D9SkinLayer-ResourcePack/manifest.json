@@ -1,0 +1,42 @@
+{
+  "format_version": 2,
+  "header": {
+    "description": "3D9 Skin Layer by PandaMine5, integrated with Better First Person head visibility.",
+    "name": "3D9 Skin Layer (Better First Person)",
+    "uuid": "64d9d678-77af-4f7f-a49f-2a9f47e51965",
+    "version": [
+      1,
+      0,
+      5
+    ],
+    "min_engine_version": [
+      1,
+      21,
+      0
+    ]
+  },
+  "modules": [
+    {
+      "description": "3D9 Skin Layer resources with first-person head visibility rules.",
+      "type": "resources",
+      "uuid": "35570af4-9828-4173-989c-ebb58ad57a23",
+      "version": [
+        1,
+        0,
+        5
+      ]
+    }
+  ],
+  "subpacks": [
+    {
+      "folder_name": "default_wide",
+      "name": "Default (Wide) - 32x, 64x, 128x Skins",
+      "memory_tier": 0
+    },
+    {
+      "folder_name": "default_slim",
+      "name": "Default (Slim) - 32x, 64x, 128x Skins",
+      "memory_tier": 0
+    }
+  ]
+}
