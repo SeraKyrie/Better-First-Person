@@ -17,7 +17,7 @@ end
 
 target("FirstPersonBody")
     add_rules("@levibuildscript/linkrule")
-    add_rules("@levibuildscript/modpacker", {modVersion = "1.2.1"})
+    add_rules("@levibuildscript/modpacker", {modVersion = "1.2.2"})
     if is_plat("windows") then
         add_defines("NOMINMAX", "UNICODE", "_HAS_CXX23=1")
         add_syslinks("user32")
