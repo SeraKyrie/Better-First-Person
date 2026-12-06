@@ -68,11 +68,14 @@ jobs:
           name: ${{ github.event.repository.name }}-${{ github.sha }}-client-windows-x64
           path: artifact
 
-      - run: cp CHANGELOG.md README.md artifact/
-        shell: bash
-
-      - run: zip -r "../${{ github.event.repository.name }}-client-windows-x64.zip" *
-        working-directory: artifact
+      - name: Prepare release package
+        run: |
+          mkdir release-package
+          cp -R artifact/FirstPersonBody release-package/FirstPersonBody
+          cp -R artifact/FirstPersonBody/. release-package/
+          cp CHANGELOG.md README.md release-package/
+          cd release-package
+          zip -r "../${{ github.event.repository.name }}-client-windows-x64.zip" *
         shell: bash
 
       - uses: softprops/action-gh-release@v3
