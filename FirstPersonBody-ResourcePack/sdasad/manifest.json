@@ -1,0 +1,29 @@
+{
+  "format_version": 2,
+  "header": {
+    "name": "Better First Person Head Visibility",
+    "description": "Hides the local player's head and headwear in first person.",
+    "uuid": "e3516332-5ee9-4123-887c-5b0d730feeb1",
+    "version": [
+      1,
+      0,
+      25
+    ],
+    "min_engine_version": [
+      1,
+      26,
+      0
+    ]
+  },
+  "modules": [
+    {
+      "type": "resources",
+      "uuid": "f4e63580-d70d-4d36-8f47-ae22f7c65379",
+      "version": [
+        1,
+        0,
+        25
+      ]
+    }
+  ]
+}
