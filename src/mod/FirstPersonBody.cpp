@@ -2242,54 +2242,8 @@ bool removeCameraPlacementHooks() {
     return removed;
 }
 
-__declspec(noinline) void hitDetectEvaluateVtableProbe(
-    HitDetectSystem* system,
-    IClientInstance& client,
-    float frameAlpha,
-    Actor& cameraEntity,
-    LocalPlayer& player,
-    bool isPicking,
-    HitResult& hitResult,
-    HitResult& liquidHitResult
-) {
-    system->_evaluateType(client, frameAlpha, cameraEntity, player, isPicking, hitResult, liquidHitResult);
-}
-
-std::optional<std::size_t> hitDetectEvaluateVtableSlot() {
-    auto const* code = static_cast<std::uint8_t const*>(
-        ll::memory::toFuncPtr(&hitDetectEvaluateVtableProbe)
-    );
-    if (code == nullptr) {
-        return std::nullopt;
-    }
-
-    for (std::size_t i = 0; i < 4 && code[0] == 0xE9; ++i) {
-        std::int32_t relativeOffset{};
-        std::memcpy(&relativeOffset, code + 1, sizeof(relativeOffset));
-        code += 5 + relativeOffset;
-    }
-
-    for (std::size_t i = 0; i + 7 <= 32; ++i) {
-        if (code[i] != 0x48 || code[i + 1] != 0x8B || code[i + 2] != 0x01 || code[i + 3] != 0x48) {
-            continue;
-        }
-
-        if (code[i + 4] == 0xFF && code[i + 5] == 0x60) {
-            auto const byteOffset = static_cast<std::int8_t>(code[i + 6]);
-            if (byteOffset >= 0 && byteOffset % static_cast<std::int8_t>(sizeof(void*)) == 0) {
-                return static_cast<std::size_t>(byteOffset) / sizeof(void*);
-            }
-        }
-        if (i + 10 <= 32 && code[i + 4] == 0x8B && code[i + 5] == 0x80) {
-            std::int32_t byteOffset{};
-            std::memcpy(&byteOffset, code + i + 6, sizeof(byteOffset));
-            if (byteOffset >= 0 && byteOffset % static_cast<std::int32_t>(sizeof(void*)) == 0) {
-                return static_cast<std::size_t>(byteOffset) / sizeof(void*);
-            }
-        }
-    }
-    return ll::memory::getVtableIndex(&HitDetectSystem::_evaluateType);
-}
+// HitDetectSystem's virtual order is destructor, reset, tick, evaluate, _evaluateType.
+constexpr std::size_t hitDetectEvaluateTypeVtableSlot = 4;
 
 bool installHitDetectCameraOffsetHook(HitDetectSystem* system) {
     if (system == nullptr) {
@@ -2305,16 +2259,8 @@ bool installHitDetectCameraOffsetHook(HitDetectSystem* system) {
     }
     hitDetectHookAttempted = true;
 
-    auto const vtableIndex = hitDetectEvaluateVtableSlot();
-    if (!vtableIndex) {
-        FirstPersonBodyMod::getInstance().getSelf().getLogger().error(
-            "Could not determine the hit-detection vtable slot."
-        );
-        return false;
-    }
-
     auto const vtable = *reinterpret_cast<ll::memory::FuncPtr**>(system);
-    hitDetectEvaluateTarget = vtable[*vtableIndex];
+    hitDetectEvaluateTarget = vtable[hitDetectEvaluateTypeVtableSlot];
     if (hitDetectEvaluateTarget == nullptr
         || ll::memory::hook(
                hitDetectEvaluateTarget,
@@ -2334,7 +2280,7 @@ bool installHitDetectCameraOffsetHook(HitDetectSystem* system) {
     hitDetectHookInstalled = true;
     FirstPersonBodyMod::getInstance().getSelf().getLogger().info(
         "Camera-offset hit-detection hook installed at vtable slot {}.",
-        *vtableIndex
+        hitDetectEvaluateTypeVtableSlot
     );
     return true;
 }
