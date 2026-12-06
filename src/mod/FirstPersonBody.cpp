@@ -1,4 +1,5 @@
 #include "mod/FirstPersonBody.h"
+#include "mod/ActionsAndStuffCompatibility.h"
 #include "mod/SettingsMenu.h"
 
 #include "ll/api/Config.h"
@@ -7,6 +8,8 @@
 #include "ll/api/mod/RegisterHelper.h"
 #include "mc/client/model/models/Model.h"
 #include "mc/client/model/models/DataDrivenGeometry.h"
+#include "mc/client/model/models/SkinnedMesh.h"
+#include "mc/client/model/models/SkinnedMeshGroup.h"
 #include "mc/client/game/ClientInstance.h"
 #include "mc/client/game/IClientInstance.h"
 #include "mc/client/hitresult/HitDetectSystem.h"
@@ -21,22 +24,32 @@
 #include "mc/client/renderer/controller/RenderController.h"
 #include "mc/client/renderer/actor/v2/DataDrivenRendererV2.h"
 #include "mc/client/renderer/game/ItemInHandRenderer.h"
+#include "mc/common/FacingID.h"
 #include "mc/deps/ecs/gamerefs_entity/EntityContext.h"
+#include "mc/network/LoopbackPacketSender.h"
+#include "mc/network/MinecraftPacketIds.h"
+#include "mc/network/packet/InventoryTransactionPacket.h"
 #include "mc/entity/components/VanillaOffsetComponent.h"
 #include "mc/deps/shared_types/v1_21_100/camera/PlayerViewMode.h"
 #include "mc/deps/core/math/Vec3.h"
 #include "mc/deps/core/string/HashedString.h"
 #include "mc/deps/renderer/Camera.h"
+#include "mc/util/MolangScriptArg.h"
+#include "mc/util/MolangVariableMap.h"
 #include "mc/util/molang/ExpressionNode.h"
 #include "mc/world/level/BlockSource.h"
 #include "mc/world/level/ShapeType.h"
+#include "mc/world/level/block/Block.h"
 #include "mc/world/gamemode/GameMode.h"
 #include "mc/world/gamemode/SurvivalMode.h"
 #include "mc/world/actor/RenderParams.h"
 #include "mc/world/actor/animation/AnimationComponent.h"
 #include "mc/world/actor/animation/BoneOrientation.h"
 #include "mc/world/actor/player/Player.h"
+#include "mc/world/inventory/transaction/ComplexInventoryTransaction.h"
+#include "mc/world/inventory/transaction/ItemUseInventoryTransaction.h"
 #include "mc/world/phys/HitResult.h"
+#include "mc/world/gamemode/InteractionResult.h"
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -51,6 +64,8 @@
 #include <mutex>
 #include <optional>
 #include <string>
+#include <tuple>
+#include <unordered_map>
 #include <unordered_set>
 #include <utility>
 #include <variant>
@@ -67,12 +82,31 @@ struct CameraPickTarget {
     uchar face;
 };
 
+struct CameraPlacementTarget {
+    BlockPos block;
+    uchar face;
+    Vec3 hit;
+    Block const* targetBlock;
+};
+
+struct CameraPlacementPacketDecision {
+    BlockPos inputBlock;
+    uchar inputFace;
+    std::optional<CameraPlacementTarget> cameraTarget;
+    std::chrono::steady_clock::time_point createdAt;
+};
+
 std::atomic<bool> firstPersonView{false};
 std::atomic<bool> enabled{true};
 std::atomic<bool> renderHookAttempted{false};
 std::atomic<bool> cameraViewStackMissingLogged{false};
 std::atomic<bool> localPlayerDitheringSuppressed{false};
 std::atomic<LocalPlayer*> activeLocalPlayer{nullptr};
+void setFirstPersonMolangVariable(Actor& actor, bool isFirstPerson) {
+    static HashedString const variableName{"variable.bfp_first_person"};
+    MolangScriptArg value{isFirstPerson ? 1.0F : 0.0F};
+    actor.mMolangVariables.get().setMolangVariable(variableName, value);
+}
 std::mutex renderedCameraOffsetMutex;
 glm::vec3 renderedCameraWorldOffset{0.0f};
 glm::vec3 renderedCameraForward{0.0f, 0.0f, -1.0f};
@@ -89,10 +123,17 @@ std::array<std::atomic<bool>, 2> hitDetectOffsetLogged{};
 std::mutex hitDetectPickTraceMutex;
 std::mutex cameraPickTargetMutex;
 std::optional<struct CameraPickTarget> latestCameraPickTarget;
+std::optional<struct CameraPickTarget> lockedCameraPickTarget;
 std::chrono::steady_clock::time_point latestCameraPickTargetUpdatedAt{};
+std::mutex cameraPlacementTargetMutex;
+std::optional<CameraPlacementTarget> latestCameraPlacementTarget;
+std::chrono::steady_clock::time_point latestCameraPlacementTargetUpdatedAt{};
+std::mutex cameraPlacementPacketDecisionMutex;
+std::optional<CameraPlacementPacketDecision> pendingCameraPlacementPacketDecision;
 bool cameraInteractionHooksInstalled = false;
+bool cameraPlacementHooksInstalled = false;
+bool cameraPlacementTransactionHookInstalled = false;
 bool cameraSelectionRenderHooksInstalled = false;
-std::atomic<bool> cameraActionTargetLogged{false};
 glm::vec3 hitDetectPickTraceOffset{0.0f};
 std::chrono::steady_clock::time_point hitDetectPickTraceChangedAt{};
 bool hitDetectPickTraceInitialized = false;
@@ -140,7 +181,7 @@ RenderedCameraState getRenderedCameraState() {
     return {renderedCameraWorldOffset, renderedCameraForward, renderedCameraForwardValid};
 }
 
-std::optional<CameraPickTarget> getRecentCameraPickTarget() {
+std::optional<CameraPickTarget> getLatestCameraPickTarget() {
     if (!enabled.load(std::memory_order_relaxed) || !firstPersonView.load(std::memory_order_relaxed)) {
         return std::nullopt;
     }
@@ -158,34 +199,116 @@ std::optional<CameraPickTarget> getRecentCameraPickTarget() {
     return latestCameraPickTarget;
 }
 
+std::optional<CameraPlacementTarget> getLatestCameraPlacementTarget() {
+    if (!enabled.load(std::memory_order_relaxed) || !firstPersonView.load(std::memory_order_relaxed)) {
+        return std::nullopt;
+    }
+
+    RenderedCameraState const cameraState = getRenderedCameraState();
+    if (!cameraState.forwardValid || glm::length(cameraState.offset) <= 0.001F) {
+        return std::nullopt;
+    }
+
+    std::lock_guard lock(cameraPlacementTargetMutex);
+    if (!latestCameraPlacementTarget
+        || std::chrono::steady_clock::now() - latestCameraPlacementTargetUpdatedAt > std::chrono::milliseconds(150)) {
+        return std::nullopt;
+    }
+    return latestCameraPlacementTarget;
+}
+
+std::optional<CameraPickTarget> getRecentCameraPickTarget() {
+    if (!enabled.load(std::memory_order_relaxed) || !firstPersonView.load(std::memory_order_relaxed)) {
+        return std::nullopt;
+    }
+
+    {
+        std::lock_guard lock(cameraPickTargetMutex);
+        if (lockedCameraPickTarget) {
+            return lockedCameraPickTarget;
+        }
+    }
+
+    return getLatestCameraPickTarget();
+}
+
+bool isCameraOffsetTargetingActive() {
+    if (!enabled.load(std::memory_order_relaxed) || !firstPersonView.load(std::memory_order_relaxed)) {
+        return false;
+    }
+    RenderedCameraState const cameraState = getRenderedCameraState();
+    return cameraState.forwardValid && glm::length(cameraState.offset) > 0.001F;
+}
+
+void lockCameraPickTarget(CameraPickTarget const& target) {
+    std::lock_guard lock(cameraPickTargetMutex);
+    lockedCameraPickTarget = target;
+}
+
+void clearLockedCameraPickTarget() {
+    std::lock_guard lock(cameraPickTargetMutex);
+    lockedCameraPickTarget.reset();
+}
+
 void publishCameraPickTarget(HitResult const& hitResult) {
     std::lock_guard lock(cameraPickTargetMutex);
+    auto const now = std::chrono::steady_clock::now();
     if (hitResult.mType == HitResultType::Tile) {
         latestCameraPickTarget = CameraPickTarget{hitResult.mBlock, hitResult.mFacing};
     } else {
         latestCameraPickTarget.reset();
     }
-    latestCameraPickTargetUpdatedAt = std::chrono::steady_clock::now();
+    latestCameraPickTargetUpdatedAt = now;
 }
 
-void logCameraActionTarget(
-    char const*        action,
-    BlockPos const&    inputBlock,
-    uchar              inputFace,
-    CameraPickTarget const& cameraTarget
-) {
-    if (cameraActionTargetLogged.exchange(true, std::memory_order_relaxed)) {
-        return;
+void publishCameraPlacementTarget(HitResult const& hitResult, BlockSource& blockSource) {
+    std::lock_guard lock(cameraPlacementTargetMutex);
+    if (hitResult.mType == HitResultType::Tile) {
+        latestCameraPlacementTarget = CameraPlacementTarget{
+            hitResult.mBlock,
+            hitResult.mFacing,
+            hitResult.mPos,
+            &blockSource.getBlock(hitResult.mBlock)
+        };
+    } else {
+        latestCameraPlacementTarget.reset();
     }
-    FirstPersonBodyMod::getInstance().getSelf().getLogger().info(
-        "Split-control block action: action={}, inputBlock={}, inputFace={}, cameraPickBlock={}, "
-        "cameraPickFace={}.",
-        action,
-        inputBlock.toString(),
-        static_cast<int>(inputFace),
-        cameraTarget.block.toString(),
-        static_cast<int>(cameraTarget.face)
-    );
+    latestCameraPlacementTargetUpdatedAt = std::chrono::steady_clock::now();
+}
+
+void recordCameraPlacementPacketDecision(
+    BlockPos const& inputBlock,
+    uchar inputFace,
+    std::optional<CameraPlacementTarget> cameraTarget
+) {
+    std::lock_guard lock(cameraPlacementPacketDecisionMutex);
+    pendingCameraPlacementPacketDecision = CameraPlacementPacketDecision{
+        inputBlock,
+        inputFace,
+        std::move(cameraTarget),
+        std::chrono::steady_clock::now()
+    };
+}
+
+std::optional<CameraPlacementPacketDecision> consumeCameraPlacementPacketDecision(
+    BlockPos const& inputBlock,
+    uchar inputFace
+) {
+    std::lock_guard lock(cameraPlacementPacketDecisionMutex);
+    if (!pendingCameraPlacementPacketDecision) {
+        return std::nullopt;
+    }
+
+    CameraPlacementPacketDecision decision = std::move(*pendingCameraPlacementPacketDecision);
+    pendingCameraPlacementPacketDecision.reset();
+    if (std::chrono::steady_clock::now() - decision.createdAt > std::chrono::milliseconds(150)
+        || decision.inputBlock.x != inputBlock.x
+        || decision.inputBlock.y != inputBlock.y
+        || decision.inputBlock.z != inputBlock.z
+        || decision.inputFace != inputFace) {
+        return std::nullopt;
+    }
+    return decision;
 }
 
 char const* cameraModeName(CameraMode mode) {
@@ -257,7 +380,17 @@ void resetCameraOffsetState() {
     {
         std::lock_guard lock(cameraPickTargetMutex);
         latestCameraPickTarget.reset();
+        lockedCameraPickTarget.reset();
         latestCameraPickTargetUpdatedAt = {};
+    }
+    {
+        std::lock_guard lock(cameraPlacementTargetMutex);
+        latestCameraPlacementTarget.reset();
+        latestCameraPlacementTargetUpdatedAt = {};
+    }
+    {
+        std::lock_guard lock(cameraPlacementPacketDecisionMutex);
+        pendingCameraPlacementPacketDecision.reset();
     }
 }
 
@@ -276,6 +409,7 @@ struct HiddenVisibilityRuleState {
 };
 
 struct HiddenControllerVisibilityState {
+    std::shared_ptr<RenderController> controller;
     ExpressionNode* expression;
     std::variant<std::unique_ptr<ExpressionNode::IComplexExpression>, float> original;
 };
@@ -291,18 +425,416 @@ struct HiddenBoneMatrixState {
 };
 
 std::vector<HiddenModelPartState> hiddenV2Parts;
+std::vector<HiddenVisibilityRuleState> hiddenV2VisibilityRules;
 std::unordered_set<ModelPart*> hiddenV2PartSet;
 std::shared_ptr<ActorRenderer> hiddenV2Renderer;
 std::vector<HiddenBoneMatrixState> hiddenV2BoneMatrices;
 std::unordered_set<Matrix*> hiddenV2BoneMatrixSet;
 ControllerVisibilityStateSet hiddenV2ControllerVisibility;
+std::atomic_bool skinLayers3DCompatibilityLogged{};
+std::atomic_bool skinLayers3DHeadlessControllerLogged{};
+std::atomic_bool skinLayers3DGeometryDiagnosticLogged{};
+std::atomic_bool skinLayers3DLegacyRenderTraceLogged{};
+std::atomic_bool skinLayers3DV2RenderTraceLogged{};
+std::atomic_bool skinLayers3DSkinnedMeshGroupsLogged{};
+std::atomic_bool skinLayers3DPostV2FrameGroupsLogged{};
+std::atomic_bool skinLayers3DV2FrameControllerEntriesLogged{};
+bool skinLayerMeshDrawHookInstalled = false;
+std::atomic_bool firstUnregisteredSkinLayerMeshDrawAfterRegistrationLogged{};
+
+struct SkinLayerMeshDrawInfo {
+    std::string geometryName;
+    size_t      groupIndex;
+    size_t      meshIndex;
+    size_t      headPartCount;
+    size_t      otherPartCount;
+    std::string headPartNames;
+};
+
+std::mutex skinLayerMeshDrawInfoMutex;
+Model const* registeredSkinLayerGroupModel = nullptr;
+std::unordered_map<SkinnedMesh const*, SkinLayerMeshDrawInfo> skinLayerMeshDrawInfo;
+std::unordered_set<SkinnedMesh const*> loggedSkinLayerMeshDraws;
 
 bool isHeadVisibilityPart(std::string const& name) {
     return name.find("head") != std::string::npos || name.find("hat") != std::string::npos
         || name.find("helmet") != std::string::npos;
 }
 
+void logHeadPartSuppressionState(
+    char const* renderPath,
+    std::vector<ModelPart*> const& parts,
+    std::atomic_bool& logged
+) {
+    size_t headPartCount = 0;
+    size_t suppressedHeadPartCount = 0;
+    std::string headPartStates;
+    for (ModelPart* part : parts) {
+        if (part == nullptr) {
+            continue;
+        }
+        std::string const& partName = part->mName.get().getString();
+        if (!isHeadVisibilityPart(partName)) {
+            continue;
+        }
+        ++headPartCount;
+        bool const suppressed = !part->mVisible || part->mNeverRender;
+        if (suppressed) {
+            ++suppressedHeadPartCount;
+        }
+        if (!headPartStates.empty()) {
+            headPartStates += ",";
+        }
+        headPartStates += partName;
+        headPartStates += suppressed ? "[hidden]" : "[visible]";
+        headPartStates += part->mNeverRender ? "[never-render]" : "[render-allowed]";
+    }
+
+    if (headPartCount == 0 || logged.exchange(true, std::memory_order_relaxed)) {
+        return;
+    }
+    FirstPersonBodyMod::getInstance().getSelf().getLogger().info(
+        "First-person {} path entered: head-parts={}, suppressed-head-parts={}, states={}.",
+        renderPath,
+        headPartCount,
+        suppressedHeadPartCount,
+        headPartStates
+    );
+}
+
+void log3DSkinLayerSkinnedMeshGroups(Model* model) {
+    if (model == nullptr || skinLayers3DSkinnedMeshGroupsLogged.load(std::memory_order_relaxed)) {
+        return;
+    }
+
+    std::vector<std::shared_ptr<DataDrivenGeometry>> geometries;
+    std::unordered_set<DataDrivenGeometry*> seenGeometries;
+    auto addGeometry = [&](std::shared_ptr<DataDrivenGeometry> const& geometry) {
+        if (geometry != nullptr && seenGeometries.insert(geometry.get()).second) {
+            geometries.push_back(geometry);
+        }
+    };
+    for (auto const& geometry : model->mGeometries.get()) {
+        addGeometry(geometry);
+    }
+    for (auto const& [controller, _] : model->mRenderControllers.get()) {
+        if (controller == nullptr) {
+            continue;
+        }
+        for (auto const& geometry : controller->mReferencedGeometries.get()) {
+            addGeometry(geometry);
+        }
+    }
+
+    std::string report = "3D9 V2 skinned-mesh group map:";
+    bool foundLayerGeometry = false;
+    for (auto const& geometry : geometries) {
+        auto const& geometryName = geometry->mGeoName.get().getString();
+        if (geometryName.find("layer_3d") == std::string::npos) {
+            continue;
+        }
+        foundLayerGeometry = true;
+        size_t headGroupCount = 0;
+        std::string groupStates;
+        auto const& groups = geometry->mSkinnedMeshGroups.get();
+        for (size_t groupIndex = 0; groupIndex < groups.size(); ++groupIndex) {
+            SkinnedMeshGroup const& group = groups[groupIndex];
+            std::unordered_set<ModelPart const*> groupParts;
+            size_t headPartCount = 0;
+            size_t otherPartCount = 0;
+            std::string headPartNames;
+            for (auto const& mesh : group.mSkinnedMeshes.get()) {
+                if (mesh == nullptr) {
+                    continue;
+                }
+                for (ModelPart* part : mesh->mSkinnedParts.get()) {
+                    if (part == nullptr || !groupParts.insert(part).second) {
+                        continue;
+                    }
+                    std::string const& partName = part->mName.get().getString();
+                    if (isHeadVisibilityPart(partName)) {
+                        ++headPartCount;
+                        if (!headPartNames.empty()) {
+                            headPartNames += ",";
+                        }
+                        headPartNames += partName;
+                    } else {
+                        ++otherPartCount;
+                    }
+                }
+            }
+            if (headPartCount == 0) {
+                continue;
+            }
+            ++headGroupCount;
+            if (!groupStates.empty()) {
+                groupStates += " ";
+            }
+            groupStates += "[index=" + std::to_string(groupIndex);
+            groupStates += ",id=" + std::to_string(group.mSkinnedMeshGroupIdentifier);
+            groupStates += ",shouldDraw=" + std::to_string(group.mShouldDrawThisFrame ? 1 : 0);
+            groupStates += ",meshes=" + std::to_string(group.mSkinnedMeshes.get().size());
+            groupStates += ",headParts=" + std::to_string(headPartCount);
+            groupStates += ",otherParts=" + std::to_string(otherPartCount);
+            groupStates += ",names=" + headPartNames + "]";
+        }
+        report += " [geometry=" + geometryName;
+        report += ",groups=" + std::to_string(groups.size());
+        report += ",head-groups=" + std::to_string(headGroupCount);
+        report += groupStates.empty() ? ",head-group-details=<none>]" : "," + groupStates + "]";
+    }
+
+    if (!foundLayerGeometry || skinLayers3DSkinnedMeshGroupsLogged.exchange(true, std::memory_order_relaxed)) {
+        return;
+    }
+    FirstPersonBodyMod::getInstance().getSelf().getLogger().info(report);
+}
+
+void log3DSkinLayerGroupsAfterV2Frame(Model* model) {
+    if (model == nullptr || skinLayers3DPostV2FrameGroupsLogged.load(std::memory_order_relaxed)) {
+        return;
+    }
+
+    std::vector<std::shared_ptr<DataDrivenGeometry>> geometries;
+    std::unordered_set<DataDrivenGeometry*> seenGeometries;
+    auto addGeometry = [&](std::shared_ptr<DataDrivenGeometry> const& geometry) {
+        if (geometry != nullptr && seenGeometries.insert(geometry.get()).second) {
+            geometries.push_back(geometry);
+        }
+    };
+    for (auto const& geometry : model->mGeometries.get()) {
+        addGeometry(geometry);
+    }
+    for (auto const& [controller, _] : model->mRenderControllers.get()) {
+        if (controller == nullptr) {
+            continue;
+        }
+        for (auto const& geometry : controller->mReferencedGeometries.get()) {
+            addGeometry(geometry);
+        }
+    }
+
+    std::string report = "3D9 V2 post-generateFrame mesh-group draw flags:";
+    bool foundLayerGeometry = false;
+    for (auto const& geometry : geometries) {
+        auto const& geometryName = geometry->mGeoName.get().getString();
+        if (geometryName.find("layer_3d") == std::string::npos) {
+            continue;
+        }
+        foundLayerGeometry = true;
+        report += " [geometry=" + geometryName;
+        auto const& groups = geometry->mSkinnedMeshGroups.get();
+        report += ",groups=" + std::to_string(groups.size());
+        for (size_t groupIndex = 0; groupIndex < groups.size(); ++groupIndex) {
+            SkinnedMeshGroup const& group = groups[groupIndex];
+            std::string headPartNames;
+            size_t headPartCount = 0;
+            std::unordered_set<ModelPart const*> groupParts;
+            for (auto const& mesh : group.mSkinnedMeshes.get()) {
+                if (mesh == nullptr) {
+                    continue;
+                }
+                for (ModelPart* part : mesh->mSkinnedParts.get()) {
+                    if (part == nullptr || !groupParts.insert(part).second) {
+                        continue;
+                    }
+                    std::string const& partName = part->mName.get().getString();
+                    if (!isHeadVisibilityPart(partName)) {
+                        continue;
+                    }
+                    ++headPartCount;
+                    if (!headPartNames.empty()) {
+                        headPartNames += ",";
+                    }
+                    headPartNames += partName;
+                }
+            }
+            report += " [index=" + std::to_string(groupIndex);
+            report += ",id=" + std::to_string(group.mSkinnedMeshGroupIdentifier);
+            report += ",shouldDraw=" + std::to_string(group.mShouldDrawThisFrame ? 1 : 0);
+            report += ",meshes=" + std::to_string(group.mSkinnedMeshes.get().size());
+            report += ",headParts=" + std::to_string(headPartCount);
+            report += ",names=" + (headPartNames.empty() ? std::string("<none>") : headPartNames) + "]";
+        }
+        report += "]";
+    }
+
+    if (foundLayerGeometry && !skinLayers3DPostV2FrameGroupsLogged.exchange(true, std::memory_order_relaxed)) {
+        FirstPersonBodyMod::getInstance().getSelf().getLogger().info(report);
+    }
+}
+
+void logV2FrameRenderControllerEntries(DataDrivenRendererV2* renderer, Model* model) {
+    if (renderer == nullptr || model == nullptr
+        || skinLayers3DV2FrameControllerEntriesLogged.load(std::memory_order_relaxed)) {
+        return;
+    }
+
+    auto const& frameScratch = renderer->mFrameScratch.get();
+    if (frameScratch == nullptr) {
+        return;
+    }
+
+    auto const& requestedEntries = frameScratch->mRenderEntries.get();
+    auto const& actors = requestedEntries.mActorsToRender.get();
+    auto const& renderParams = requestedEntries.mRenderParams.get();
+    auto const& controllerEntries = frameScratch->mDataDrivenRendererData.get().mRenderControllers.get();
+    auto const& controllerActors =
+        frameScratch->mDataDrivenRendererData.get().mRenderControllerToActorIdx.get();
+    auto* player = activeLocalPlayer.load(std::memory_order_relaxed);
+
+    std::optional<uint> localActorIndex;
+    for (size_t actorIndex = 0; actorIndex < actors.size(); ++actorIndex) {
+        if (actors[actorIndex] == player) {
+            localActorIndex = static_cast<uint>(actorIndex);
+            break;
+        }
+    }
+    if (!localActorIndex.has_value()) {
+        for (size_t paramIndex = 0; paramIndex < renderParams.size(); ++paramIndex) {
+            auto* params = renderParams[paramIndex];
+            if (params != nullptr && params->mActor == player) {
+                localActorIndex = static_cast<uint>(paramIndex);
+                break;
+            }
+        }
+    }
+
+    std::string report = "3D9 V2 frame render-controller entries:";
+    report += " actors=" + std::to_string(actors.size());
+    report += ",renderParams=" + std::to_string(renderParams.size());
+    report += ",controllerEntries=" + std::to_string(controllerEntries.size());
+    report += ",controllerActorMap=" + std::to_string(controllerActors.size());
+    report += ",localActorIndex=";
+    report += localActorIndex.has_value() ? std::to_string(*localActorIndex) : "<not-found>";
+
+    if (localActorIndex.has_value()) {
+        size_t entryCount = std::min(controllerEntries.size(), controllerActors.size());
+        for (size_t entryIndex = 0; entryIndex < entryCount; ++entryIndex) {
+            uint const actorIndex = type_safe::get(controllerActors[entryIndex]);
+            if (actorIndex != *localActorIndex) {
+                continue;
+            }
+            auto const& entry = controllerEntries[entryIndex];
+            uint const controllerIndex = entry.mRenderControllerIdx;
+            report += " [entry=" + std::to_string(entryIndex);
+            report += ",controllerIndex=" + std::to_string(controllerIndex);
+            report += ",subLayer=" + std::to_string(entry.mSubRenderLayerIndex);
+            report += ",count=" + std::to_string(entry.mCount);
+            if (controllerIndex < model->mRenderControllers.get().size()) {
+                auto const& [controller, enabledExpression] = model->mRenderControllers.get()[controllerIndex];
+                report += ",modelControllerAtIndex=";
+                report += controller == nullptr ? "<null>" : controller->mName.get().getString();
+                if (controller != nullptr) {
+                    for (auto const& geometry : controller->mReferencedGeometries.get()) {
+                        if (geometry != nullptr) {
+                            report += ",geometry=" + geometry->mGeoName.get().getString();
+                        }
+                    }
+                }
+                auto const* enabledValue = std::get_if<float>(&enabledExpression.mImpl.get());
+                if (enabledValue != nullptr) {
+                    report += ",enabled=" + std::to_string(*enabledValue);
+                }
+            } else {
+                report += ",modelController=<index-out-of-range>";
+            }
+            report += "]";
+        }
+    }
+
+    if (!skinLayers3DV2FrameControllerEntriesLogged.exchange(true, std::memory_order_relaxed)) {
+        FirstPersonBodyMod::getInstance().getSelf().getLogger().info(report);
+    }
+}
+
+void register3DSkinLayerSkinnedMeshGroups(Model* model) {
+    if (model == nullptr) {
+        return;
+    }
+
+    std::lock_guard lock(skinLayerMeshDrawInfoMutex);
+    if (registeredSkinLayerGroupModel == model) {
+        return;
+    }
+
+    registeredSkinLayerGroupModel = model;
+    skinLayerMeshDrawInfo.clear();
+    loggedSkinLayerMeshDraws.clear();
+    firstUnregisteredSkinLayerMeshDrawAfterRegistrationLogged.store(false, std::memory_order_relaxed);
+
+    std::vector<std::shared_ptr<DataDrivenGeometry>> geometries;
+    std::unordered_set<DataDrivenGeometry*> seenGeometries;
+    auto addGeometry = [&](std::shared_ptr<DataDrivenGeometry> const& geometry) {
+        if (geometry != nullptr && seenGeometries.insert(geometry.get()).second) {
+            geometries.push_back(geometry);
+        }
+    };
+    for (auto const& geometry : model->mGeometries.get()) {
+        addGeometry(geometry);
+    }
+    for (auto const& [controller, _] : model->mRenderControllers.get()) {
+        if (controller == nullptr) {
+            continue;
+        }
+        for (auto const& geometry : controller->mReferencedGeometries.get()) {
+            addGeometry(geometry);
+        }
+    }
+
+    for (auto const& geometry : geometries) {
+        auto const& geometryName = geometry->mGeoName.get().getString();
+        if (geometryName.find("layer_3d") == std::string::npos) {
+            continue;
+        }
+        auto const& groups = geometry->mSkinnedMeshGroups.get();
+        for (size_t groupIndex = 0; groupIndex < groups.size(); ++groupIndex) {
+            SkinnedMeshGroup const& group = groups[groupIndex];
+            auto const& meshes = group.mSkinnedMeshes.get();
+            for (size_t meshIndex = 0; meshIndex < meshes.size(); ++meshIndex) {
+                auto const& mesh = meshes[meshIndex];
+                if (mesh == nullptr) {
+                    continue;
+                }
+                SkinLayerMeshDrawInfo info{
+                    .geometryName = geometryName,
+                    .groupIndex = groupIndex,
+                    .meshIndex = meshIndex,
+                };
+                std::unordered_set<ModelPart const*> meshParts;
+                for (ModelPart* part : mesh->mSkinnedParts.get()) {
+                    if (part == nullptr || !meshParts.insert(part).second) {
+                        continue;
+                    }
+                    std::string const& partName = part->mName.get().getString();
+                    if (isHeadVisibilityPart(partName)) {
+                        ++info.headPartCount;
+                        if (!info.headPartNames.empty()) {
+                            info.headPartNames += ",";
+                        }
+                        info.headPartNames += partName;
+                    } else {
+                        ++info.otherPartCount;
+                    }
+                }
+                skinLayerMeshDrawInfo.emplace(mesh.get(), std::move(info));
+            }
+        }
+    }
+    FirstPersonBodyMod::getInstance().getSelf().getLogger().info(
+        "Registered local 3D9 layer mesh pointers for draw tracing: {}.",
+        skinLayerMeshDrawInfo.size()
+    );
+}
+
+std::vector<ModelPart*> const& headModelParts(Model* model);
+void suppressHeadInFirstPersonPartVisibility(
+    ModelPart*                               part,
+    std::vector<HiddenVisibilityRuleState>& hiddenRules
+);
+
 void overrideControllerVisibility(
+    std::shared_ptr<RenderController> const& controller,
     ExpressionNode& expression,
     ControllerVisibilityStateSet& stateSet,
     float value
@@ -314,26 +846,134 @@ void overrideControllerVisibility(
     }
     auto& expressionImpl = expression.mImpl.get();
     auto& state = stateSet.states.emplace_back();
+    state.controller = controller;
     state.expression = &expression;
     state.original = std::move(expressionImpl);
     expressionImpl = value;
+    controller->mShouldRebuildAnimationMatrices = true;
 }
 
-void suppressControllerVisibility(ExpressionNode& expression, ControllerVisibilityStateSet& stateSet) {
-    overrideControllerVisibility(expression, stateSet, 0.0F);
+void suppressControllerVisibility(
+    std::shared_ptr<RenderController> const& controller,
+    ExpressionNode& expression,
+    ControllerVisibilityStateSet& stateSet
+) {
+    overrideControllerVisibility(controller, expression, stateSet, 0.0F);
+}
+
+void enable3DSkinLayersInFirstPerson(Model* model, ControllerVisibilityStateSet& stateSet) {
+    if (model == nullptr) {
+        return;
+    }
+
+    auto& renderControllers = model->mRenderControllers.get();
+    bool hasFirstPersonLayer = false;
+    bool hasThirdPersonLayer = false;
+    bool hasHeadlessFirstPersonLayer = false;
+    for (auto const& [controller, _] : renderControllers) {
+        if (controller == nullptr) {
+            continue;
+        }
+        auto const& name = controller->mName.get().getString();
+        hasFirstPersonLayer |= name == "controller.render.pandamine5.first_person_layer";
+        hasThirdPersonLayer |= name == "controller.render.pandamine5.third_person_layer";
+        hasHeadlessFirstPersonLayer |= name == "controller.render.bfp.first_person_headless";
+    }
+    if (!hasFirstPersonLayer || !hasThirdPersonLayer) {
+        return;
+    }
+
+    for (auto& [controller, enabled] : renderControllers) {
+        if (controller == nullptr) {
+            continue;
+        }
+        auto const& name = controller->mName.get().getString();
+        if (name == "controller.render.pandamine5.first_person_layer") {
+            suppressControllerVisibility(controller, enabled, stateSet);
+        } else if (name == "controller.render.pandamine5.third_person_layer") {
+            overrideControllerVisibility(controller, enabled, stateSet, hasHeadlessFirstPersonLayer ? 0.0F : 1.0F);
+        } else if (name == "controller.render.bfp.first_person_headless") {
+            overrideControllerVisibility(controller, enabled, stateSet, 1.0F);
+        } else if (name == "controller.render.player.first_person") {
+            for (auto& [partName, expression] : controller->mPartVisibility.get()) {
+                if (partName == "*Sleeve" || partName == "jacket" || partName == "*Pants") {
+                    suppressControllerVisibility(controller, expression, stateSet);
+                }
+            }
+        }
+    }
+    if (!skinLayers3DCompatibilityLogged.exchange(true, std::memory_order_relaxed)) {
+        FirstPersonBodyMod::getInstance().getSelf().getLogger().info(
+            "3D9 Skin Layer first-person compatibility is active."
+        );
+    }
+    if (hasHeadlessFirstPersonLayer
+        && !skinLayers3DHeadlessControllerLogged.exchange(true, std::memory_order_relaxed)) {
+        FirstPersonBodyMod::getInstance().getSelf().getLogger().info(
+            "3D9 first-person headless geometry controller is active."
+        );
+    }
+    if (!skinLayers3DGeometryDiagnosticLogged.exchange(true, std::memory_order_relaxed)) {
+        std::string report = "3D9 first-person runtime geometry:";
+        size_t modelHatPartCount = 0;
+        for (ModelPart* part : headModelParts(model)) {
+            auto const& partName = part->mName.get().getString();
+            if (partName == "hat" || partName.rfind("hat_", 0) == 0) {
+                ++modelHatPartCount;
+            }
+        }
+        report += " model-hat-parts=";
+        report += std::to_string(modelHatPartCount);
+        for (auto const& [controller, enabled] : renderControllers) {
+            if (controller == nullptr) {
+                continue;
+            }
+            auto const& name = controller->mName.get().getString();
+            if (name != "controller.render.pandamine5.third_person_layer"
+                && name != "controller.render.bfp.first_person_headless") {
+                continue;
+            }
+            auto const* enabledValue = std::get_if<float>(&enabled.mImpl.get());
+            report += " [";
+            report += name;
+            report += " enabled=";
+            report += enabledValue == nullptr ? "expression" : std::to_string(*enabledValue);
+            for (auto const& geometry : controller->mReferencedGeometries.get()) {
+                if (geometry == nullptr) {
+                    continue;
+                }
+                size_t hatBoneCount = 0;
+                for (auto const& part : geometry->mModelParts.get()) {
+                    auto const& partName = part.mName.get().getString();
+                    if (partName == "hat" || partName.rfind("hat_", 0) == 0) {
+                        ++hatBoneCount;
+                    }
+                }
+                report += " geometry=";
+                report += geometry->mGeoName.get().getString();
+                report += " hat-bones=";
+                report += std::to_string(hatBoneCount);
+            }
+            report += "]";
+        }
+        FirstPersonBodyMod::getInstance().getSelf().getLogger().info(report);
+    }
 }
 
 void suppressModelControllerVisibility(Model* model, ControllerVisibilityStateSet& stateSet) {
     if (model == nullptr) {
         return;
     }
+    enable3DSkinLayersInFirstPerson(model, stateSet);
     for (auto const& [controller, _] : model->mRenderControllers.get()) {
         if (controller == nullptr) {
             continue;
         }
+        bool is3D9ThirdPersonLayer =
+            controller->mName.get().getString() == "controller.render.pandamine5.third_person_layer";
         for (auto& [partName, expression] : controller->mPartVisibility.get()) {
-            if (isHeadVisibilityPart(partName)) {
-                suppressControllerVisibility(expression, stateSet);
+            if (isHeadVisibilityPart(partName) || (is3D9ThirdPersonLayer && partName != "*")) {
+                suppressControllerVisibility(controller, expression, stateSet);
             }
         }
     }
@@ -343,16 +983,19 @@ void restoreControllerVisibility(ControllerVisibilityStateSet& stateSet) {
     while (!stateSet.states.empty()) {
         auto& state = stateSet.states.back();
         state.expression->mImpl.get() = std::move(state.original);
+        state.controller->mShouldRebuildAnimationMatrices = true;
         stateSet.states.pop_back();
     }
 }
 
 std::vector<ModelPart*> const& headModelParts(Model* model) {
     struct Cache {
-        Model*      model = nullptr;
-        void const* allPartsData = nullptr;
-        void const* geometriesData = nullptr;
-        size_t      partCount = 0;
+        Model*             model = nullptr;
+        void const*        allPartsData = nullptr;
+        void const*        geometriesData = nullptr;
+        void const*        renderControllersData = nullptr;
+        size_t             partCount = 0;
+        std::uintptr_t     referencedGeometrySignature = 0;
         std::vector<ModelPart*> parts;
     };
     thread_local Cache cache;
@@ -364,14 +1007,39 @@ std::vector<ModelPart*> const& headModelParts(Model* model) {
 
     auto const& allParts = model->mAllParts.get();
     auto const& geometries = model->mGeometries.get();
+    auto const& renderControllers = model->mRenderControllers.get();
     size_t partCount = allParts.size();
     for (auto const& geometry : geometries) {
         if (geometry != nullptr) {
             partCount += geometry->mModelParts.get().size();
         }
     }
+    std::uintptr_t referencedGeometrySignature = 1469598103934665603ULL;
+    for (auto const& [controller, _] : renderControllers) {
+        if (controller == nullptr) {
+            continue;
+        }
+        auto const& referencedGeometries = controller->mReferencedGeometries.get();
+        referencedGeometrySignature =
+            (referencedGeometrySignature * 1099511628211ULL)
+            ^ reinterpret_cast<std::uintptr_t>(controller.get());
+        referencedGeometrySignature =
+            (referencedGeometrySignature * 1099511628211ULL)
+            ^ reinterpret_cast<std::uintptr_t>(referencedGeometries.data());
+        for (auto const& geometry : referencedGeometries) {
+            if (geometry != nullptr) {
+                partCount += geometry->mModelParts.get().size();
+                referencedGeometrySignature =
+                    (referencedGeometrySignature * 1099511628211ULL)
+                    ^ reinterpret_cast<std::uintptr_t>(geometry.get());
+            }
+        }
+    }
     if (cache.model == model && cache.allPartsData == allParts.data()
-        && cache.geometriesData == geometries.data() && cache.partCount == partCount) {
+        && cache.geometriesData == geometries.data()
+        && cache.renderControllersData == renderControllers.data()
+        && cache.partCount == partCount
+        && cache.referencedGeometrySignature == referencedGeometrySignature) {
         return cache.parts;
     }
 
@@ -398,6 +1066,19 @@ std::vector<ModelPart*> const& headModelParts(Model* model) {
             addHeadRoot(&part);
         }
     }
+    for (auto const& [controller, _] : renderControllers) {
+        if (controller == nullptr) {
+            continue;
+        }
+        for (auto const& geometry : controller->mReferencedGeometries.get()) {
+            if (geometry == nullptr) {
+                continue;
+            }
+            for (ModelPart& part : geometry->mModelParts.get()) {
+                addHeadRoot(&part);
+            }
+        }
+    }
 
     while (!pending.empty()) {
         ModelPart* part = pending.back();
@@ -415,7 +1096,9 @@ std::vector<ModelPart*> const& headModelParts(Model* model) {
     cache.model = model;
     cache.allPartsData = allParts.data();
     cache.geometriesData = geometries.data();
+    cache.renderControllersData = renderControllers.data();
     cache.partCount = partCount;
+    cache.referencedGeometrySignature = referencedGeometrySignature;
     return cache.parts;
 }
 
@@ -468,13 +1151,18 @@ void restoreHiddenV2Parts() {
     hiddenV2Parts.clear();
     hiddenV2PartSet.clear();
     hiddenV2Renderer.reset();
+    for (auto const& state : hiddenV2VisibilityRules) {
+        std::get<float>(state.expression->mImpl.get()) = state.originalValue;
+    }
+    hiddenV2VisibilityRules.clear();
     restoreControllerVisibility(hiddenV2ControllerVisibility);
     restoreHiddenV2HeadBones();
 }
 
 bool restoreV2HeadForUi() {
     if (hiddenV2Renderer == nullptr
-        || (hiddenV2Parts.empty() && hiddenV2ControllerVisibility.states.empty() && hiddenV2BoneMatrices.empty())) {
+        || (hiddenV2Parts.empty() && hiddenV2VisibilityRules.empty()
+            && hiddenV2ControllerVisibility.states.empty() && hiddenV2BoneMatrices.empty())) {
         return false;
     }
 
@@ -482,6 +1170,10 @@ bool restoreV2HeadForUi() {
         state.part->mVisible = state.wasVisible;
         state.part->mNeverRender = state.wasNeverRender;
     }
+    for (auto const& state : hiddenV2VisibilityRules) {
+        std::get<float>(state.expression->mImpl.get()) = state.originalValue;
+    }
+    hiddenV2VisibilityRules.clear();
     restoreControllerVisibility(hiddenV2ControllerVisibility);
     restoreHiddenV2HeadBones();
     return true;
@@ -491,6 +1183,7 @@ void reapplyV2HeadAfterUi(LocalPlayer* player) {
     for (auto const& state : hiddenV2Parts) {
         state.part->mVisible = false;
         state.part->mNeverRender = true;
+        suppressHeadInFirstPersonPartVisibility(state.part, hiddenV2VisibilityRules);
     }
     if (hiddenV2Renderer != nullptr) {
         suppressModelControllerVisibility(hiddenV2Renderer->mModel.get(), hiddenV2ControllerVisibility);
@@ -523,6 +1216,7 @@ void suppressV2ModelHead(std::shared_ptr<ActorRenderer> const& renderer) {
         }
         part->mVisible = false;
         part->mNeverRender = true;
+        suppressHeadInFirstPersonPartVisibility(part, hiddenV2VisibilityRules);
     }
 }
 
@@ -534,7 +1228,7 @@ void suppressHeadInFirstPersonPartVisibility(
         return;
     }
 
-    for (auto [controller, expression] : part->mIsVisibleMap.get()) {
+    for (auto&& [controller, expression] : part->mIsVisibleMap.get()) {
         if (controller == nullptr) {
             continue;
         }
@@ -606,6 +1300,7 @@ LL_TYPE_INSTANCE_HOOK(
         if (model != nullptr) {
             forEachHeadModelPart(model, hidePart);
         }
+        logHeadPartSuppressionState("legacy DataDrivenRenderer", headParts, skinLayers3DLegacyRenderTraceLogged);
     }
     origin(renderContext, actorRenderData);
     for (auto const& state : hiddenParts) {
@@ -639,11 +1334,18 @@ LL_TYPE_INSTANCE_HOOK(
     bool suppressHead = enabled.load(std::memory_order_relaxed)
         && firstPersonView.load(std::memory_order_relaxed)
         && player != nullptr && &actor == player;
+    if (player != nullptr && &actor == player) {
+        setFirstPersonMolangVariable(actor, suppressHead);
+    }
     if (suppressHead) {
         auto* localPlayer = static_cast<Player*>(player);
         suppressAnimationHeadBones(actor.mAnimationComponent.get());
         suppressAnimationHeadBones(localPlayer->mFirstPersonAnimationComponent.get());
         suppressV2ModelHead(renderer);
+        Model* const model = renderer == nullptr ? nullptr : renderer->mModel.get();
+        register3DSkinLayerSkinnedMeshGroups(model);
+        logHeadPartSuppressionState("V2 actor-submit", headModelParts(model), skinLayers3DV2RenderTraceLogged);
+        log3DSkinLayerSkinnedMeshGroups(model);
     }
     bool result = origin(actor, renderer, shadowContext);
     if (suppressHead && !result) {
@@ -661,9 +1363,85 @@ LL_TYPE_INSTANCE_HOOK(
     GameplayRelatedRenderData const& renderData
 ) {
     uint result = origin(renderData);
+    Model* const model = hiddenV2Renderer == nullptr ? nullptr : hiddenV2Renderer->mModel.get();
+    logV2FrameRenderControllerEntries(this, model);
+    log3DSkinLayerGroupsAfterV2Frame(model);
     restoreHiddenV2Parts();
     restoreHiddenV2HeadBones();
     return result;
+}
+
+LL_TYPE_INSTANCE_HOOK(
+    SkinLayerSkinnedMeshDrawHook,
+    ll::memory::HookPriority::Low,
+    SkinnedMesh,
+    &SkinnedMesh::draw,
+    void,
+    ScreenContext&                          screenContext,
+    dragon::RenderMetadata const&           renderMetadata,
+    RenderController const*                 renderController,
+    uint                                    subRenderLayerIndex,
+    MaterialVariants const&                 materialVariants,
+    ClientPBRTextureData const&             textureData,
+    SortedMeshDrawList*                     sortedMeshDrawList,
+    std::optional<glm::mat4x4> const&       previousActorTransform,
+    std::optional<MERSUniformData> const&   mersUniforms,
+    ShadowContext                           shadowContext,
+    bool                                    isDitheringEnabled
+) {
+    std::optional<SkinLayerMeshDrawInfo> drawInfo;
+    bool shouldDraw = mShouldDrawThisFrame;
+    size_t registeredMeshCount = 0;
+    {
+        std::lock_guard lock(skinLayerMeshDrawInfoMutex);
+        registeredMeshCount = skinLayerMeshDrawInfo.size();
+        auto const found = skinLayerMeshDrawInfo.find(this);
+        if (found != skinLayerMeshDrawInfo.end() && loggedSkinLayerMeshDraws.insert(this).second) {
+            drawInfo = found->second;
+        }
+    }
+    std::string const controllerName =
+        renderController == nullptr ? "<null>" : renderController->mName.get().getString();
+    if (drawInfo.has_value()) {
+        FirstPersonBodyMod::getInstance().getSelf().getLogger().info(
+            "3D9 skinned-mesh draw observed: geometry={}, group={}, mesh={}, controller={}, shouldDraw={}, "
+            "headParts={}, otherParts={}, names={}.",
+            drawInfo->geometryName,
+            drawInfo->groupIndex,
+            drawInfo->meshIndex,
+            controllerName,
+            shouldDraw ? 1 : 0,
+            drawInfo->headPartCount,
+            drawInfo->otherPartCount,
+            drawInfo->headPartNames.empty() ? "<none>" : drawInfo->headPartNames
+        );
+    } else if (registeredMeshCount != 0
+               && !firstUnregisteredSkinLayerMeshDrawAfterRegistrationLogged.exchange(
+                   true,
+                   std::memory_order_relaxed
+               )) {
+        FirstPersonBodyMod::getInstance().getSelf().getLogger().info(
+            "Skinned-mesh draw after local 3D9 registration did not match a registered mesh: "
+            "controller={}, shouldDraw={}, parts={}, registeredMeshes={}.",
+            controllerName,
+            shouldDraw ? 1 : 0,
+            mSkinnedParts.get().size(),
+            registeredMeshCount
+        );
+    }
+    origin(
+        screenContext,
+        renderMetadata,
+        renderController,
+        subRenderLayerIndex,
+        materialVariants,
+        textureData,
+        sortedMeshDrawList,
+        previousActorTransform,
+        mersUniforms,
+        shadowContext,
+        isDitheringEnabled
+    );
 }
 
 bool installRenderPlayerModelHook(IClientInstance& client) {
@@ -855,12 +1633,27 @@ void hitDetectCameraOffsetDetour(
     auto* const blockSource = client.getRegion();
     glm::vec3 rayDirection = cameraState.forward;
     float const directionLength = glm::length(rayDirection);
-    constexpr float extraCameraOffsetReach = 2.5F;
-    float const range = (isPicking ? system->mPickRange : system->mInteractRange) + extraCameraOffsetReach;
+    if (std::isfinite(directionLength) && directionLength > 0.001F) {
+        rayDirection /= directionLength;
+    }
+    constexpr float maxCameraTargetReach = 5.0F;
+    float range = std::min(isPicking ? system->mPickRange : system->mInteractRange, maxCameraTargetReach);
+    glm::vec3 const cameraToPlayerOrigin{
+        expectedRayOrigin.x - vanillaCameraOrigin.x,
+        expectedRayOrigin.y - vanillaCameraOrigin.y,
+        expectedRayOrigin.z - vanillaCameraOrigin.z
+    };
+    float const projection = glm::dot(cameraToPlayerOrigin, rayDirection);
+    float const discriminant = projection * projection + range * range
+        - glm::dot(cameraToPlayerOrigin, cameraToPlayerOrigin);
+    if (discriminant <= 0.0F) {
+        range = 0.0F;
+    } else {
+        range = -projection + std::sqrt(discriminant);
+    }
     if (cameraState.forwardValid && blockSource != nullptr
         && std::isfinite(directionLength) && directionLength > 0.001F
         && std::isfinite(range) && range > 0.0F) {
-        rayDirection /= directionLength;
         Vec3 const rayEnd{
             expectedRayOrigin.x + rayDirection.x * range,
             expectedRayOrigin.y + rayDirection.y * range,
@@ -924,6 +1717,8 @@ void hitDetectCameraOffsetDetour(
         liquidHitResult = cameraLiquidHit;
         if (isPicking) {
             publishCameraPickTarget(cameraHit);
+        } else {
+            publishCameraPlacementTarget(cameraHit, *blockSource);
         }
     }
     if (!hitDetectOffsetLogged[pickingIndex].exchange(true, std::memory_order_relaxed)) {
@@ -1025,8 +1820,12 @@ LL_TYPE_INSTANCE_HOOK(
 ) {
     auto const cameraTarget = getRecentCameraPickTarget();
     if (cameraTarget) {
-        logCameraActionTarget("start", pos, face, *cameraTarget);
+        lockCameraPickTarget(*cameraTarget);
         return origin(cameraTarget->block, cameraTarget->face, hasDestroyedBlock);
+    }
+    if (isCameraOffsetTargetingActive()) {
+        hasDestroyedBlock = false;
+        return false;
     }
     return origin(pos, face, hasDestroyedBlock);
 }
@@ -1043,8 +1842,12 @@ LL_TYPE_INSTANCE_HOOK(
 ) {
     auto const cameraTarget = getRecentCameraPickTarget();
     if (cameraTarget) {
-        logCameraActionTarget("survival-start", pos, face, *cameraTarget);
+        lockCameraPickTarget(*cameraTarget);
         return origin(cameraTarget->block, cameraTarget->face, hasDestroyedBlock);
+    }
+    if (isCameraOffsetTargetingActive()) {
+        hasDestroyedBlock = false;
+        return false;
     }
     return origin(pos, face, hasDestroyedBlock);
 }
@@ -1062,8 +1865,11 @@ LL_TYPE_INSTANCE_HOOK(
 ) {
     auto const cameraTarget = getRecentCameraPickTarget();
     if (cameraTarget) {
-        logCameraActionTarget("continue", pos, face, *cameraTarget);
         return origin(cameraTarget->block, cameraTarget->face, playerPos, hasDestroyedBlock);
+    }
+    if (isCameraOffsetTargetingActive()) {
+        hasDestroyedBlock = false;
+        return false;
     }
     return origin(pos, face, playerPos, hasDestroyedBlock);
 }
@@ -1079,9 +1885,173 @@ LL_TYPE_INSTANCE_HOOK(
     auto const cameraTarget = getRecentCameraPickTarget();
     if (cameraTarget) {
         origin(cameraTarget->block);
+        clearLockedCameraPickTarget();
+        return;
+    }
+    if (isCameraOffsetTargetingActive()) {
+        clearLockedCameraPickTarget();
         return;
     }
     origin(pos);
+    clearLockedCameraPickTarget();
+}
+
+Vec3 getCameraPlacementLocalHit(CameraPlacementTarget const& cameraTarget) {
+    return {
+        cameraTarget.hit.x - static_cast<float>(cameraTarget.block.x),
+        cameraTarget.hit.y - static_cast<float>(cameraTarget.block.y),
+        cameraTarget.hit.z - static_cast<float>(cameraTarget.block.z)
+    };
+}
+
+char const* getVanillaPlacementRoute(
+    BlockPos const& inputBlock,
+    uchar inputFace,
+    CameraPlacementTarget const& cameraTarget
+) {
+    constexpr uchar topFace = static_cast<uchar>(FacingID::Up);
+    constexpr uchar bottomFace = static_cast<uchar>(FacingID::Down);
+    bool const targetsSameBlock = inputBlock.x == cameraTarget.block.x
+        && inputBlock.y == cameraTarget.block.y
+        && inputBlock.z == cameraTarget.block.z;
+    if (inputFace == topFace && cameraTarget.face != topFace && !targetsSameBlock) {
+        return "vanilla-top-face";
+    }
+    if (inputFace != topFace && inputFace != bottomFace && cameraTarget.face == bottomFace) {
+        return "vanilla-side-face";
+    }
+    return nullptr;
+}
+
+bool placementTargetMatches(
+    BlockPos const& inputBlock,
+    uchar inputFace,
+    CameraPlacementTarget const& cameraTarget
+) {
+    return inputBlock.x == cameraTarget.block.x
+        && inputBlock.y == cameraTarget.block.y
+        && inputBlock.z == cameraTarget.block.z
+        && inputFace == cameraTarget.face;
+}
+
+LL_TYPE_INSTANCE_HOOK(
+    GameModeCameraOffsetUseItemOnHook,
+    ll::memory::HookPriority::High,
+    GameMode,
+    &GameMode::$useItemOn,
+    InteractionResult,
+    ItemStack& item,
+    BlockPos const& at,
+    uchar face,
+    Vec3 const& hit,
+    HandSlot handSlot,
+    Block const* targetBlock,
+    bool isFirstEvent
+) {
+    auto const cameraTarget = getLatestCameraPlacementTarget();
+    if (!cameraTarget || cameraTarget->targetBlock == nullptr) {
+        recordCameraPlacementPacketDecision(at, face, std::nullopt);
+        return origin(item, at, face, hit, handSlot, targetBlock, isFirstEvent);
+    }
+
+    char const* const vanillaRoute = getVanillaPlacementRoute(at, face, *cameraTarget);
+    bool const targetMatches = placementTargetMatches(at, face, *cameraTarget);
+    if (vanillaRoute != nullptr || targetMatches) {
+        recordCameraPlacementPacketDecision(at, face, std::nullopt);
+        return origin(item, at, face, hit, handSlot, targetBlock, isFirstEvent);
+    }
+
+    recordCameraPlacementPacketDecision(at, face, cameraTarget);
+    Vec3 const selectedHit = cameraTarget->hit;
+    InteractionResult result = origin(
+        item,
+        cameraTarget->block,
+        cameraTarget->face,
+        selectedHit,
+        handSlot,
+        cameraTarget->targetBlock,
+        isFirstEvent
+    );
+    if (!result.mSuccess) {
+        recordCameraPlacementPacketDecision(at, face, std::nullopt);
+        result = origin(item, at, face, hit, handSlot, targetBlock, isFirstEvent);
+    }
+    return result;
+}
+
+LL_TYPE_INSTANCE_HOOK(
+    SurvivalModeCameraOffsetUseItemOnHook,
+    ll::memory::HookPriority::High,
+    SurvivalMode,
+    &SurvivalMode::$useItemOn,
+    InteractionResult,
+    ItemStack& item,
+    BlockPos const& at,
+    uchar face,
+    Vec3 const& hit,
+    HandSlot handSlot,
+    Block const* targetBlock,
+    bool isFirstEvent
+) {
+    auto const cameraTarget = getLatestCameraPlacementTarget();
+    if (!cameraTarget || cameraTarget->targetBlock == nullptr) {
+        recordCameraPlacementPacketDecision(at, face, std::nullopt);
+        return origin(item, at, face, hit, handSlot, targetBlock, isFirstEvent);
+    }
+
+    char const* const vanillaRoute = getVanillaPlacementRoute(at, face, *cameraTarget);
+    bool const targetMatches = placementTargetMatches(at, face, *cameraTarget);
+    if (vanillaRoute != nullptr || targetMatches) {
+        recordCameraPlacementPacketDecision(at, face, std::nullopt);
+        return origin(item, at, face, hit, handSlot, targetBlock, isFirstEvent);
+    }
+
+    recordCameraPlacementPacketDecision(at, face, cameraTarget);
+    Vec3 const selectedHit = cameraTarget->hit;
+    InteractionResult result = origin(
+        item,
+        cameraTarget->block,
+        cameraTarget->face,
+        selectedHit,
+        handSlot,
+        cameraTarget->targetBlock,
+        isFirstEvent
+    );
+    if (!result.mSuccess) {
+        recordCameraPlacementPacketDecision(at, face, std::nullopt);
+        result = origin(item, at, face, hit, handSlot, targetBlock, isFirstEvent);
+    }
+    return result;
+}
+
+LL_TYPE_INSTANCE_HOOK(
+    CameraOffsetPlacementTransactionHook,
+    ll::memory::HookPriority::Low,
+    LoopbackPacketSender,
+    &LoopbackPacketSender::$send,
+    void,
+    Packet& packet
+) {
+    if (packet.getId() == MinecraftPacketIds::InventoryTransaction) {
+        auto& transactionPacket = static_cast<InventoryTransactionPacket&>(packet);
+        auto* const transaction = transactionPacket.mTransaction.get();
+        if (transaction != nullptr && transaction->mType == ComplexInventoryTransaction::Type::ItemUseTransaction) {
+            auto& itemUse = static_cast<ItemUseInventoryTransaction&>(*transaction);
+            if (itemUse.mActionType == ItemUseInventoryTransaction::ActionType::Place) {
+                BlockPos const inputBlock = itemUse.mPos.get();
+                uchar const inputFace = itemUse.mFace;
+                auto const decision = consumeCameraPlacementPacketDecision(inputBlock, inputFace);
+                if (decision && decision->cameraTarget && decision->cameraTarget->targetBlock != nullptr) {
+                    CameraPlacementTarget const& cameraTarget = *decision->cameraTarget;
+                    itemUse.mPos.get() = cameraTarget.block;
+                    itemUse.mFace = cameraTarget.face;
+                    itemUse.mClickPos.get() = getCameraPlacementLocalHit(cameraTarget);
+                    itemUse.mTargetBlockId = cameraTarget.targetBlock->mNetworkId;
+                }
+            }
+        }
+    }
+    origin(packet);
 }
 
 LL_TYPE_INSTANCE_HOOK(
@@ -1211,6 +2181,63 @@ bool removeCameraInteractionHooks() {
     bool const removed = stopRemoved && continueRemoved && survivalStartRemoved && startRemoved;
     if (removed) {
         cameraInteractionHooksInstalled = false;
+    }
+    return removed;
+}
+
+bool installCameraPlacementHooks() {
+    if (cameraPlacementHooksInstalled) {
+        return true;
+    }
+
+    if (GameModeCameraOffsetUseItemOnHook::hook() != 0) {
+        FirstPersonBodyMod::getInstance().getSelf().getLogger().error(
+            "Could not install the GameMode block-placement target hook."
+        );
+        return false;
+    }
+    if (SurvivalModeCameraOffsetUseItemOnHook::hook() != 0) {
+        FirstPersonBodyMod::getInstance().getSelf().getLogger().error(
+            "Could not install the SurvivalMode block-placement target hook."
+        );
+        if (!GameModeCameraOffsetUseItemOnHook::unhook()) {
+            FirstPersonBodyMod::getInstance().getSelf().getLogger().error(
+                "Could not roll back the GameMode block-placement target hook."
+            );
+        }
+        return false;
+    }
+
+    if (CameraOffsetPlacementTransactionHook::hook() == 0) {
+        cameraPlacementTransactionHookInstalled = true;
+    } else {
+        FirstPersonBodyMod::getInstance().getSelf().getLogger().error(
+            "Could not install the placement transaction synchronization hook."
+        );
+    }
+
+    cameraPlacementHooksInstalled = true;
+    FirstPersonBodyMod::getInstance().getSelf().getLogger().info(
+        "Camera-offset block-placement hooks installed."
+    );
+    return true;
+}
+
+bool removeCameraPlacementHooks() {
+    if (!cameraPlacementHooksInstalled && !cameraPlacementTransactionHookInstalled) {
+        return true;
+    }
+
+    bool const survivalRemoved = !cameraPlacementHooksInstalled || SurvivalModeCameraOffsetUseItemOnHook::unhook();
+    bool const gameModeRemoved = !cameraPlacementHooksInstalled || GameModeCameraOffsetUseItemOnHook::unhook();
+    bool const transactionRemoved = !cameraPlacementTransactionHookInstalled
+        || CameraOffsetPlacementTransactionHook::unhook();
+    bool const removed = survivalRemoved && gameModeRemoved && transactionRemoved;
+    if (survivalRemoved && gameModeRemoved) {
+        cameraPlacementHooksInstalled = false;
+    }
+    if (transactionRemoved) {
+        cameraPlacementTransactionHookInstalled = false;
     }
     return removed;
 }
@@ -1346,6 +2373,9 @@ LL_TYPE_INSTANCE_HOOK(
     auto perspective = mClientInstance.getOptions().getPlayerViewPerspective();
     bool isFirstPerson =
         perspective == static_cast<int>(SharedTypes::v1_21_100::PlayerViewMode::FirstPerson);
+    if (player != nullptr) {
+        setFirstPersonMolangVariable(*player, enabled.load(std::memory_order_relaxed) && isFirstPerson);
+    }
     if (isFirstPerson && player != nullptr) {
         installHitDetectCameraOffsetHook(mClientInstance.getHitDetectSystem());
         glm::vec3 viewDirection = camera.mForward.get();
@@ -1621,6 +2651,18 @@ bool FirstPersonBodyMod::load() {
                 }
             }
         }
+        if (version < 14) {
+            positions = data.find("cameraPositions");
+            std::size_t const lookingDownIndex = static_cast<std::size_t>(CameraMode::LookingDown);
+            if (positions != data.end() && positions->is_array() && lookingDownIndex < positions->size()
+                && (*positions)[lookingDownIndex].is_object()) {
+                auto& lookingDown = (*positions)[lookingDownIndex];
+                if (std::abs(lookingDown.value("vertical", config.cameraPositions[lookingDownIndex].vertical) - 0.1F)
+                    <= 0.0001F) {
+                    lookingDown["vertical"] = config.cameraPositions[lookingDownIndex].vertical;
+                }
+            }
+        }
         data.erase("cameraBasePositions");
         data.erase("cameraCollision");
         return ll::config::defaultConfigUpdater(config, data);
@@ -1628,8 +2670,8 @@ bool FirstPersonBodyMod::load() {
     bool needsSave = !ll::config::loadConfig(mConfig, sourceConfigPath, migrateConfig);
     needsSave = needsSave || migrateLegacyConfig;
 
-    needsSave = needsSave || mConfig.version != 13;
-    mConfig.version = 13;
+    needsSave = needsSave || mConfig.version != 14;
+    mConfig.version = 14;
     if (mConfig.menuKey < 0) {
         mConfig.menuKey = 0x76;
         needsSave = true;
@@ -1659,6 +2701,9 @@ bool FirstPersonBodyMod::load() {
     }
     mEnabled = mConfig.enabled;
     enabled.store(mEnabled, std::memory_order_relaxed);
+    if (mEnabled) {
+        patchActionsAndStuffPlayerEntity();
+    }
     return true;
 }
 
@@ -1668,7 +2713,7 @@ FirstPersonBodyConfig FirstPersonBodyMod::getSettings() const {
 }
 
 void FirstPersonBodyMod::updateSettings(FirstPersonBodyConfig settings, bool persist) {
-    settings.version = 13;
+    settings.version = 14;
     if (settings.menuKey < 0) {
         settings.menuKey = 0x76;
     }
@@ -1767,9 +2812,22 @@ bool FirstPersonBodyMod::enable() {
         }
         return false;
     }
+    if (SkinLayerSkinnedMeshDrawHook::hook() != 0) {
+        getSelf().getLogger().error(
+            "Could not install the 3D9 skinned-mesh draw diagnostic; mesh draw calls will not be traced."
+        );
+    } else {
+        skinLayerMeshDrawHookInstalled = true;
+        getSelf().getLogger().info("3D9 skinned-mesh draw diagnostic installed.");
+    }
     if (!installCameraInteractionHooks()) {
         getSelf().getLogger().error(
             "Camera-offset split-control block interactions will remain vanilla."
+        );
+    }
+    if (!installCameraPlacementHooks()) {
+        getSelf().getLogger().error(
+            "Camera-offset block placement will remain vanilla."
         );
     }
     if (!installCameraSelectionRenderHooks()) {
@@ -1789,6 +2847,7 @@ bool FirstPersonBodyMod::disable() {
     if (mHookInstalled) {
         bool hitDetectHookRemoved = removeHitDetectCameraOffsetHook();
         bool cameraInteractionHooksRemoved = removeCameraInteractionHooks();
+        bool cameraPlacementHooksRemoved = removeCameraPlacementHooks();
         bool cameraSelectionRenderHooksRemoved = removeCameraSelectionRenderHooks();
         bool cameraHookRemoved = FirstPersonViewHook::unhook();
         bool itemHookRemoved = VanillaFirstPersonItemsHook::unhook();
@@ -1796,10 +2855,17 @@ bool FirstPersonBodyMod::disable() {
         bool legacyHeadHookRemoved = HideFirstPersonHeadHook::unhook();
         bool v2HeadHookRemoved = DataDrivenRendererV2ActorSubmitHook::unhook();
         bool v2FrameHookRemoved = DataDrivenRendererV2FrameHook::unhook();
-        if (!hitDetectHookRemoved || !cameraInteractionHooksRemoved || !cameraSelectionRenderHooksRemoved
+        bool skinLayerMeshDrawHookRemoved = !skinLayerMeshDrawHookInstalled
+            || SkinLayerSkinnedMeshDrawHook::unhook();
+        if (skinLayerMeshDrawHookRemoved) {
+            skinLayerMeshDrawHookInstalled = false;
+        }
+        if (!hitDetectHookRemoved || !cameraInteractionHooksRemoved || !cameraPlacementHooksRemoved
+            || !cameraSelectionRenderHooksRemoved
             || !cameraHookRemoved
             || !itemHookRemoved || !ditheringHookRemoved
-            || !legacyHeadHookRemoved || !v2HeadHookRemoved || !v2FrameHookRemoved) {
+            || !legacyHeadHookRemoved || !v2HeadHookRemoved || !v2FrameHookRemoved
+            || !skinLayerMeshDrawHookRemoved) {
             getSelf().getLogger().error("Failed to remove one or more Better First Person hooks.");
             return false;
         }

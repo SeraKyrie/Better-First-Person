@@ -17,7 +17,7 @@ end
 
 target("FirstPersonBody")
     add_rules("@levibuildscript/linkrule")
-    add_rules("@levibuildscript/modpacker", {modVersion = "1.1.2"})
+    add_rules("@levibuildscript/modpacker", {modVersion = "1.2.0"})
     if is_plat("windows") then
         add_defines("NOMINMAX", "UNICODE", "_HAS_CXX23=1")
         add_syslinks("user32")
@@ -57,20 +57,10 @@ target("FirstPersonBody")
     add_includedirs("src")
     after_build(function (target)
         local resourcePackDir = path.join(os.projectdir(), "FirstPersonBody-ResourcePack")
+        local threeDSkinLayerDir = path.join(resourcePackDir, "3D9SkinLayer-ResourcePack")
         local outputModDir = path.join(os.projectdir(), "bin", target:name())
-        local manifestPath = path.join(outputModDir, "manifest.json")
-        local manifestText = assert(io.readfile(manifestPath), "Generated mod manifest is missing.")
-        local updatedManifest, replacements =
-            manifestText:gsub('"name"%s*:%s*"FirstPersonBody"', '"name": "Better First Person"', 1)
-        if replacements == 0 and not updatedManifest:find('"name"%s*:%s*"Better First Person"') then
-            raise("Could not set the generated mod name to Better First Person.")
-        end
-        io.writefile(manifestPath, updatedManifest)
-        local writtenManifest = assert(io.readfile(manifestPath), "Could not read the generated mod manifest.")
-        if not writtenManifest:find('"name"%s*:%s*"Better First Person"') then
-            raise("The generated mod manifest did not retain the Better First Person name.")
-        end
         local outputResourcePackDir = path.join(outputModDir, "resource_packs", "FirstPersonBody")
+        local outputThreeDSkinLayerDir = path.join(outputModDir, "resource_packs", "3D9SkinLayer")
         local outputRenderControllersDir = path.join(outputResourcePackDir, "render_controllers")
         local outputUiDir = path.join(outputResourcePackDir, "ui")
         local outputCrosshairTextureDir = path.join(outputResourcePackDir, "textures", "ui")
@@ -88,6 +78,13 @@ target("FirstPersonBody")
         if not os.isdir(outputResourcePackDir) then
             os.mkdir(outputResourcePackDir)
         end
+        if not os.isdir(threeDSkinLayerDir) then
+            raise("The bundled 3D9 Skin Layer resource-pack source is missing.")
+        end
+        if os.isdir(outputThreeDSkinLayerDir) then
+            os.rm(outputThreeDSkinLayerDir)
+        end
+        os.mkdir(outputThreeDSkinLayerDir)
         if not os.isdir(outputRenderControllersDir) then
             os.mkdir(outputRenderControllersDir)
         end
@@ -178,5 +175,18 @@ target("FirstPersonBody")
                 path.join(resourcePackDir, "textures", "kxm", "shell", fileName),
                 path.join(outputKxmShellDir, fileName)
             )
+        end
+        for _, filePath in ipairs(os.files(path.join(threeDSkinLayerDir, "**"))) do
+            local relativePath = path.relative(filePath, threeDSkinLayerDir)
+            local outputPath = path.join(outputThreeDSkinLayerDir, relativePath)
+            local outputDirectory = path.directory(outputPath)
+            if not os.isdir(outputDirectory) then
+                os.mkdir(outputDirectory)
+            end
+            os.cp(filePath, outputPath)
+        end
+        local packDataPath = path.join(threeDSkinLayerDir, ".data")
+        if os.isfile(packDataPath) then
+            os.cp(packDataPath, path.join(outputThreeDSkinLayerDir, ".data"))
         end
     end)

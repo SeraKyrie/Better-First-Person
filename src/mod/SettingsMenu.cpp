@@ -350,7 +350,7 @@ void drawOffsetSlider(
     static constexpr std::array<std::string_view, 3> labels{
         "Forward / back",
         "Left / right",
-        "Up / down"
+        "Down / up"
     };
     auto const card = offsetSliderBounds(panel, index);
     bool const selected = selectedRow == index + 2;
