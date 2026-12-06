@@ -7,6 +7,9 @@
       "textures": ["Texture.default"],
       "part_visibility": [
         { "*": true },
+        { "*Sleeve": true },
+        { "jacket": true },
+        { "*Pants": true },
         { "head": "query.is_in_ui || variable.is_paperdoll" },
         { "hat": "query.is_in_ui || variable.is_paperdoll" },
         { "headwear": "query.is_in_ui || variable.is_paperdoll" },
