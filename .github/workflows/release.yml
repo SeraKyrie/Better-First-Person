@@ -75,7 +75,15 @@ jobs:
           cp -R artifact/FirstPersonBody/. release-package/
           cp CHANGELOG.md README.md release-package/
           cd release-package
-          zip -r "../${{ github.event.repository.name }}-client-windows-x64.zip" *
+          # Put the mod manifest before bundled resource-pack manifests for older launcher importers.
+          zip -r "../${{ github.event.repository.name }}-client-windows-x64.zip" \
+            manifest.json \
+            FirstPersonBody.dll \
+            FirstPersonBody.pdb \
+            FirstPersonBody \
+            resource_packs \
+            README.md \
+            CHANGELOG.md
         shell: bash
 
       - uses: softprops/action-gh-release@v3
