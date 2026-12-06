@@ -1,5 +1,4 @@
-/.xmake/
-/build/
-/bin/
-*.zip
+.xmake/
+build/
+bin/
 *.pdb
