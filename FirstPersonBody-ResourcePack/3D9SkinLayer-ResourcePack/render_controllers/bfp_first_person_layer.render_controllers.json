@@ -1,0 +1,28 @@
+{
+  "format_version": "1.8.0",
+  "render_controllers": {
+    "controller.render.bfp.first_person_headless": {
+      "geometry": "Geometry.layer_3d_headless_wide",
+      "materials": [
+        {
+          "*": "Material.player"
+        }
+      ],
+      "textures": [
+        "Texture.default"
+      ],
+      "part_visibility": [
+        {
+          "*": true
+        }
+      ],
+      "is_hurt_color": {
+        "r": "v.hurt_time = q.life_time; return 0.7;",
+        "g": 0.0,
+        "b": 0.0,
+        "a": 0.5
+      },
+      "on_fire_color": {}
+    }
+  }
+}

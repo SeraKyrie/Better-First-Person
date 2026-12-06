@@ -1,0 +1,61 @@
+PandaMine's 3D Skin Layer – License Agreement
+
+This license governs the use, distribution, and modification of "PandaMine's 3D Skin Layer".
+By downloading or using the Mod, you agree to the terms below.
+
+1. Ownership and Attribution
+- The Mod is the intellectual property of PandaMine5.
+- You may not claim ownership or authorship of the Mod or any modified versions.
+
+2. Use and Distribution
+- You are granted a non-exclusive, non-transferable, revocable license to use the Mod for personal, non-commercial purposes only.
+- You are allowed to share links to the Mod only through the following platforms: MCPEDL, CurseForge, ModBay, and Linkvertise.
+- Redistribution through any other means, such as MediaFire links, file-hosting services, or direct file uploads, is strictly prohibited.
+
+3. Use of External Resources
+- This Mod includes compatibility support for the "Java Animations" pack by Ambient.
+- "Java Animations" is not owned or created by PandaMine5 and is only included to improve user compatibility.
+- Full credit goes to Ambient for their work.
+- If you wish to use or modify "Java Animations" separately, you must refer to Ambient’s original license or page.
+
+4. Banned Third-Party Websites
+The following websites are strictly prohibited from redistributing, hosting, or using materials from this Mod without written permission from PandaMine5:
+- 3minecraft
+- 9minecraft
+- tlauncher.org
+- getmod.ru
+- giga.de
+- gl-mods.ru
+- goldmods-minecraft.ru
+- gid-minecraft
+- hackphoenix.com
+- and many more...
+
+- The current list of banned sites can be found at: https://stopmodreposts.org
+- Any site not listed must still request permission before sharing or hosting this Mod.
+
+5. Modification and Source Code
+- You may not extract, reverse engineer, decompile, or disassemble the Mod’s source code.
+- You may not modify the Mod unless given explicit written permission by the author.
+
+6. Monetization
+- You may not monetize the Mod or any of its derivatives.
+- This includes using it in monetized videos, livestreams, or content that receives donations or payment.
+- You are allowed to make videos or livestreams using the Mod if you include the following credit in the description:
+  "This Mod was created by PandaMine5."
+- If your video includes download links or showcases the Mod, the credit is required.
+- Any unauthorized earnings from the Mod must be sent to the author as compensation.
+
+7. Termination
+- The author may revoke this license at any time if the terms are violated.
+- If revoked, you must stop using and delete all copies of the Mod.
+
+8. Disclaimer of Warranty
+- The Mod is provided “as is,” with no warranties, express or implied.
+- The author is not responsible for any damages that may arise from using the Mod.
+
+9. Governing Law
+- This license is governed by the laws of Ukraine.
+
+(c) 2025 PandaMine5
+All rights reserved.

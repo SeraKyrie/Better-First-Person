@@ -1,0 +1,216 @@
+{
+  "format_version": "1.8.0",
+  "render_controllers": {
+    "controller.render.pandamine5.first_person_layer": {
+      "geometry": "Geometry.layer_3d_wide",
+      "materials": [
+        {
+          "*": "Material.player"
+        }
+      ],
+      "textures": [
+        "Texture.default"
+      ],
+      "part_visibility": [
+        {
+          "*": false
+        },
+        {
+          "rightSleeve_*": "q.get_equipped_item_name(0, 1) == '' || q.get_equipped_item_name(0, 1) == 'filled_map'"
+        },
+        {
+          "leftSleeve_*": "(q.get_equipped_item_name(0, 1) == 'filled_map' && q.get_equipped_item_name('off_hand') != 'shield') || (q.get_equipped_item_name('off_hand') == 'filled_map' && !q.item_is_charged) || (!q.item_is_charged && (v.item_use_normalized > 0 && v.item_use_normalized < 1.0))"
+        }
+      ],
+      "is_hurt_color": {
+        "r": "v.hurt_time = q.life_time; return 0.7;",
+        "g": 0.0,
+        "b": 0.0,
+        "a": 0.5
+      },
+      "on_fire_color": {}
+    },
+    "controller.render.pandamine5.third_person_layer": {
+      "geometry": "Geometry.layer_3d_wide",
+      "materials": [
+        {
+          "*": "Material.player"
+        }
+      ],
+      "textures": [
+        "Texture.default"
+      ],
+      "part_visibility": [
+        {
+          "*": true
+        },
+        {
+          "1Layer3": "query.is_in_ui || variable.is_paperdoll || !query.is_first_person"
+        },
+        {
+          "1Layer4": "query.is_in_ui || variable.is_paperdoll || !query.is_first_person"
+        },
+        {
+          "1Layer5": "query.is_in_ui || variable.is_paperdoll || !query.is_first_person"
+        },
+        {
+          "1Layer6": "query.is_in_ui || variable.is_paperdoll || !query.is_first_person"
+        },
+        {
+          "2Layer4": "query.is_in_ui || variable.is_paperdoll || !query.is_first_person"
+        },
+        {
+          "Line41": "query.is_in_ui || variable.is_paperdoll || !query.is_first_person"
+        },
+        {
+          "Line42": "query.is_in_ui || variable.is_paperdoll || !query.is_first_person"
+        },
+        {
+          "Line43": "query.is_in_ui || variable.is_paperdoll || !query.is_first_person"
+        },
+        {
+          "Line44": "query.is_in_ui || variable.is_paperdoll || !query.is_first_person"
+        },
+        {
+          "Line45": "query.is_in_ui || variable.is_paperdoll || !query.is_first_person"
+        },
+        {
+          "Line46": "query.is_in_ui || variable.is_paperdoll || !query.is_first_person"
+        },
+        {
+          "Line47": "query.is_in_ui || variable.is_paperdoll || !query.is_first_person"
+        },
+        {
+          "Line48": "query.is_in_ui || variable.is_paperdoll || !query.is_first_person"
+        },
+        {
+          "Line65": "query.is_in_ui || variable.is_paperdoll || !query.is_first_person"
+        },
+        {
+          "Line66": "query.is_in_ui || variable.is_paperdoll || !query.is_first_person"
+        },
+        {
+          "Line67": "query.is_in_ui || variable.is_paperdoll || !query.is_first_person"
+        },
+        {
+          "Line68": "query.is_in_ui || variable.is_paperdoll || !query.is_first_person"
+        },
+        {
+          "Line69": "query.is_in_ui || variable.is_paperdoll || !query.is_first_person"
+        },
+        {
+          "Line70": "query.is_in_ui || variable.is_paperdoll || !query.is_first_person"
+        },
+        {
+          "Line71": "query.is_in_ui || variable.is_paperdoll || !query.is_first_person"
+        },
+        {
+          "Line72": "query.is_in_ui || variable.is_paperdoll || !query.is_first_person"
+        },
+        {
+          "Line73": "query.is_in_ui || variable.is_paperdoll || !query.is_first_person"
+        },
+        {
+          "Line74": "query.is_in_ui || variable.is_paperdoll || !query.is_first_person"
+        },
+        {
+          "Line75": "query.is_in_ui || variable.is_paperdoll || !query.is_first_person"
+        },
+        {
+          "Line76": "query.is_in_ui || variable.is_paperdoll || !query.is_first_person"
+        },
+        {
+          "Line77": "query.is_in_ui || variable.is_paperdoll || !query.is_first_person"
+        },
+        {
+          "Line78": "query.is_in_ui || variable.is_paperdoll || !query.is_first_person"
+        },
+        {
+          "Line79": "query.is_in_ui || variable.is_paperdoll || !query.is_first_person"
+        },
+        {
+          "Line80": "query.is_in_ui || variable.is_paperdoll || !query.is_first_person"
+        },
+        {
+          "Line81": "query.is_in_ui || variable.is_paperdoll || !query.is_first_person"
+        },
+        {
+          "Line82": "query.is_in_ui || variable.is_paperdoll || !query.is_first_person"
+        },
+        {
+          "Line83": "query.is_in_ui || variable.is_paperdoll || !query.is_first_person"
+        },
+        {
+          "Line84": "query.is_in_ui || variable.is_paperdoll || !query.is_first_person"
+        },
+        {
+          "Line85": "query.is_in_ui || variable.is_paperdoll || !query.is_first_person"
+        },
+        {
+          "Line86": "query.is_in_ui || variable.is_paperdoll || !query.is_first_person"
+        },
+        {
+          "Line87": "query.is_in_ui || variable.is_paperdoll || !query.is_first_person"
+        },
+        {
+          "Line88": "query.is_in_ui || variable.is_paperdoll || !query.is_first_person"
+        },
+        {
+          "Line89": "query.is_in_ui || variable.is_paperdoll || !query.is_first_person"
+        },
+        {
+          "Line90": "query.is_in_ui || variable.is_paperdoll || !query.is_first_person"
+        },
+        {
+          "Line91": "query.is_in_ui || variable.is_paperdoll || !query.is_first_person"
+        },
+        {
+          "Line92": "query.is_in_ui || variable.is_paperdoll || !query.is_first_person"
+        },
+        {
+          "Line93": "query.is_in_ui || variable.is_paperdoll || !query.is_first_person"
+        },
+        {
+          "Line94": "query.is_in_ui || variable.is_paperdoll || !query.is_first_person"
+        },
+        {
+          "Line95": "query.is_in_ui || variable.is_paperdoll || !query.is_first_person"
+        },
+        {
+          "Line96": "query.is_in_ui || variable.is_paperdoll || !query.is_first_person"
+        },
+        {
+          "hat": "query.is_in_ui || variable.is_paperdoll || !query.is_first_person"
+        },
+        {
+          "hat_0": "query.is_in_ui || variable.is_paperdoll || !query.is_first_person"
+        },
+        {
+          "hat_1": "query.is_in_ui || variable.is_paperdoll || !query.is_first_person"
+        },
+        {
+          "hat_2": "query.is_in_ui || variable.is_paperdoll || !query.is_first_person"
+        },
+        {
+          "hat_3": "query.is_in_ui || variable.is_paperdoll || !query.is_first_person"
+        },
+        {
+          "hat_4": "query.is_in_ui || variable.is_paperdoll || !query.is_first_person"
+        },
+        {
+          "hat_5": "query.is_in_ui || variable.is_paperdoll || !query.is_first_person"
+        },
+        {
+          "head": "query.is_in_ui || variable.is_paperdoll || !query.is_first_person"
+        }
+      ],
+      "is_hurt_color": {
+        "r": "v.hurt_time = q.life_time; return 0.7;",
+        "g": 0.0,
+        "b": 0.0,
+        "a": 0.5
+      },
+      "on_fire_color": {}
+    }
+  }
+}
