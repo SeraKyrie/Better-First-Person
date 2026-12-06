@@ -2288,7 +2288,7 @@ std::optional<std::size_t> hitDetectEvaluateVtableSlot() {
             }
         }
     }
-    return ll::memory::getVtableIndex(ll::memory::toFuncPtr(&hitDetectEvaluateVtableProbe));
+    return ll::memory::getVtableIndex(&HitDetectSystem::_evaluateType);
 }
 
 bool installHitDetectCameraOffsetHook(HitDetectSystem* system) {
